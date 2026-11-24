@@ -19,7 +19,8 @@ const QUOTE_PLACEHOLDER_RECIPIENT = '0x000000000000000000000000000000000000dEaD'
 const TOKENS = CHAIN.tokens;
 const PAIRS = CHAIN.pairs;
 const V2_VENUES = CHAIN.v2Venues;
-const LIB_V3 = CHAIN.v3;
+const LIB_V3 = CHAIN.v3;                 // backward-compat: LibertySwap V3 single object
+const V3_VENUES = CHAIN.v3Venues;        // v5.8.0: full v3 factory map (discovery iterates this)
 const LIB_BRIDGE = CHAIN.bridge;
 
 const SEL = {
@@ -319,9 +320,12 @@ async function discoverPools(enabled) {
       calls.push({ target: v.factory, data: SEL.getPair + pad32(A) + pad32(B) });
       meta.push({ kind: 'v2', venue: id, label: v.label, feePpm: v.feePpm, a, b });
     }
-    if (enabled.liberty_v3) for (const fee of LIB_V3.fees) {
-      calls.push({ target: LIB_V3.factory, data: SEL.getPool + pad32(A) + pad32(B) + u256(fee) });
-      meta.push({ kind: 'v3', venue: 'liberty_v3', label: `${LIB_V3.label} ${fee / 10000}%`, feePpm: BigInt(fee), a, b });
+    for (const [id, v] of Object.entries(V3_VENUES)) {
+      if (!enabled[id]) continue;
+      for (const fee of v.fees) {
+        calls.push({ target: v.factory, data: SEL.getPool + pad32(A) + pad32(B) + u256(fee) });
+        meta.push({ kind: 'v3', venue: id, label: `${v.label} ${fee / 10000}%`, feePpm: BigInt(fee), a, b });
+      }
     }
   }
   if (!calls.length) return [];
@@ -567,7 +571,7 @@ async function simulateExecute(executor, calldata) {
 }
 function setRpcs(urls) { RPCS.splice(0, RPCS.length, ...urls); activeRpc = RPCS[0]; }
 
-if (typeof module !== 'undefined') module.exports = { CHAIN, TOKENS, PAIRS, V2_VENUES, LIB_V3, LIB_BRIDGE, rpc, multicall,
+if (typeof module !== 'undefined') module.exports = { CHAIN, TOKENS, PAIRS, V2_VENUES, LIB_V3, V3_VENUES, LIB_BRIDGE, rpc, multicall,
   encodeMulticall, decodeMulticall, v2AmountOut, sqrtAtTick, makeV3State, v3MaxIn, v3AmountOut, buildV3Intervals, v3MaxInMulti, v3AmountOutMulti, makeLeg, findOptimal,
   evalCycle, discoverPools, EXEC, packLeg, encodeExecute, decodeRevert, simulateExecute, setRpcs, fetchPoolStates, setV3DepthCap, adaptiveDepth, v3SingleIntervalCapS, scanCycles, wplsUsd, tokenUsd, libertyRouters, libertyQuote, fmtUnits, parseUnits, symOf };
 

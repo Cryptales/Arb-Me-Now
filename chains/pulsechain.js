@@ -4,6 +4,11 @@
 // DEX venues, V3 factory/fee tiers, the wrapped-native token, Multicall3, the public
 // RPC endpoints, and the MEV/submission relay defaults.
 //
+// v5.8.0 added four on-chain-verified venues: 9inch v2 (0.30%) in V2_VENUES, and a new
+// V3_VENUES map that generalizes v3 discovery from the single LibertySwap factory to a
+// map (9mm V3, 9inch V3, pDex V3 alongside the unchanged LibertySwap V3). The existing
+// `v3` export (LibertySwap single object) is kept for backward-compat.
+//
 // IMPORTANT — behavior-preserving: every address, decimal, fee tier, and endpoint
 // below is copied VERBATIM from the pre-refactor engine.js / server/keeper.js. Do not
 // "clean up" casing or values here — they are matched byte-for-byte on purpose so the
@@ -30,13 +35,26 @@ const PAIRS = [['WPLS','PLSX'],['WPLS','HEX'],['WPLS','pDAI'],['WPLS','DAI'],['W
 
 // Fees verified: PulseX v1/v2 = 29 bps (router getAmountsOut matched exactly);
 // 9mm v2 = 25 bps (back-solved from on-chain Swap/Sync events, every sample = 25.00 bps).
+// v5.8.0: 9inch v2 = 30 bps (back-solved against 9inch v2 router getAmountsOut, EXACT match).
 const V2_VENUES = {
-  pulsex_v1: { label: 'PulseX v1', factory: '0x1715a3e4a142d8b698131108995174f37aeba10d', feePpm: 2900n },
-  pulsex_v2: { label: 'PulseX v2', factory: '0x29ea7545def87022badc76323f373ea1e707c523', feePpm: 2900n },
-  ninemm_v2: { label: '9mm v2',    factory: '0x3a0fa7884dd93f3cd234bbe2a0958ef04b05e13b', feePpm: 2500n },
+  pulsex_v1:   { label: 'PulseX v1', factory: '0x1715a3e4a142d8b698131108995174f37aeba10d', feePpm: 2900n },
+  pulsex_v2:   { label: 'PulseX v2', factory: '0x29ea7545def87022badc76323f373ea1e707c523', feePpm: 2900n },
+  ninemm_v2:   { label: '9mm v2',    factory: '0x3a0fa7884dd93f3cd234bbe2a0958ef04b05e13b', feePpm: 2500n },
+  nineinch_v2: { label: '9inch v2',  factory: '0x5b9F077A77db37F3Be0A5b5d31BAeff4bc5C0bD7', feePpm: 3000n },
 };
 
-const LIB_V3 = { label: 'LibertySwap V3', factory: '0x796fcbdc956b85797efe21145aa97599b7fb36a6', fees: [100, 500, 2500, 10000] };
+// v5.8.0: v3 is now a MAP of factories (all standard PancakeV3/UniV3 getPool + slot0/
+// liquidity/tickSpacing/ticks interface, verified on-chain). liberty_v3 is kept FIRST and
+// byte-identical to the pre-v5.8.0 single factory so its pool labels/logs are unchanged.
+const V3_VENUES = {
+  liberty_v3:  { label: 'LibertySwap V3', factory: '0x796fcbdc956b85797efe21145aa97599b7fb36a6', fees: [100, 500, 2500, 10000] },
+  ninemm_v3:   { label: '9mm V3',         factory: '0xe50DbDC88E87a2C92984d794bcF3D1d76f619C68', fees: [100, 500, 2500, 10000] },
+  nineinch_v3: { label: '9inch V3',       factory: '0xCfd33C867C9F031AadfF7939Cb8086Ee5ae88c41', fees: [100, 500, 2500, 10000] },
+  pdex_v3:     { label: 'pDex V3',        factory: '0x271Fd3BDBD6e56c16c8b32b9a72D635191c9ECcf', fees: [2500, 10000] },
+};
+
+// Backward-compat: the legacy single LibertySwap-V3 object still exported as `v3`.
+const LIB_V3 = V3_VENUES.liberty_v3;
 
 // LibertySwap bridge symbols (from /v3/app/routers) mapped to PulseChain tokens.
 const LIB_BRIDGE = {
@@ -56,7 +74,8 @@ module.exports = {
   tokens:   TOKENS,
   pairs:    PAIRS,
   v2Venues: V2_VENUES,
-  v3:       LIB_V3,
+  v3:       LIB_V3,                                        // backward-compat: LibertySwap V3 single object
+  v3Venues: V3_VENUES,                                    // v5.8.0: full v3 factory map (engine iterates this)
   bridge:   LIB_BRIDGE,
   libertyBase: 'https://apis.libertyswap.finance/v3',
 

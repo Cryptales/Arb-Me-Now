@@ -155,7 +155,7 @@ function num(v, name, { min = -Infinity, max = Infinity, allowNull = false } = {
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 const nowIso = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
-const KEEPER_VERSION = 'v5.7.0';
+const KEEPER_VERSION = 'v5.8.0';
 
 // ════════════════════════════════════════════════════════════════════════════
 // MAIN
@@ -623,7 +623,7 @@ async function main() {
   // Scan the chain at the current tip and return annotated, net-positive candidates
   // (optimal-size net USD >= minProfitUsd, dust/suspicious filtered) sorted best-first.
   async function scanCandidates() {
-    const enabled = { pulsex_v1: true, pulsex_v2: true, ninemm_v2: true, liberty_v3: true };
+    const enabled = { pulsex_v1: true, pulsex_v2: true, ninemm_v2: true, nineinch_v2: true, liberty_v3: true, ninemm_v3: true, nineinch_v3: true, pdex_v3: true };
     if (!scanCandidates._pools || scanCandidates._n++ % 120 === 0) {
       scanCandidates._pools = await E.discoverPools(enabled);
       scanCandidates._n = 1;
@@ -1220,7 +1220,7 @@ async function main() {
 
   async function runSimTest() {
     console.log('── --simtest: encode + callStatic an execute() against the live contract ──');
-    const enabled = { pulsex_v1: true, pulsex_v2: true, ninemm_v2: true, liberty_v3: true };
+    const enabled = { pulsex_v1: true, pulsex_v2: true, ninemm_v2: true, nineinch_v2: true, liberty_v3: true, ninemm_v3: true, nineinch_v3: true, pdex_v3: true };
     const basePools = await E.discoverPools(enabled);
     console.log(`  discovered ${basePools.length} pools`);
     const { block, pools: livePools } = await E.fetchPoolStates(basePools, amountInRaw, startAddr);

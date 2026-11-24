@@ -174,7 +174,7 @@ async function scan() {
   const ts = new Date().toISOString().slice(0, 19).replace('T', ' ');
   try {
     // 1. Discover pools (fetches factory/router lists once; cached after first call)
-    const enabled = { pulsex_v1: true, pulsex_v2: true, ninemm_v2: true, liberty_v3: true };
+    const enabled = { pulsex_v1: true, pulsex_v2: true, ninemm_v2: true, nineinch_v2: true, liberty_v3: true, ninemm_v3: true, nineinch_v3: true, pdex_v3: true };
     if (!cachedPools || scanCount % 120 === 1) cachedPools = await E.discoverPools(enabled); // re-discover every ~120 scans
     const pools = cachedPools;
     if (!pools.length) throw new Error('No pools discovered');
