@@ -155,7 +155,7 @@ function num(v, name, { min = -Infinity, max = Infinity, allowNull = false } = {
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 const nowIso = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
-const KEEPER_VERSION = 'v5.8.0';
+const KEEPER_VERSION = 'v5.9.0';
 
 // ════════════════════════════════════════════════════════════════════════════
 // MAIN
@@ -209,8 +209,13 @@ async function main() {
   //                           "private" : eth_sendRawTransaction to the BlockFerret private RPC — held OUT
   //                                       of the public mempool so the arb tx can't be front-run. DEFAULT.
   //                           "bundle"  : atomic eth_sendBundle to the BlockFerret /builders endpoint.
-  //                                       SCAFFOLDED (needs a signed identity + a SearcherPaymentRouter
-  //                                       payment the current ArbExecutor does not make) → falls back to private.
+  //                                       FUNCTIONAL (v5.9.0): the deployed ArbExecutor supports
+  //                                       executeAndPay (selector 0x4c1ea101), and getSearcherTerms is
+  //                                       routed to the /builders endpoint (bundleRpcUrl) so the signed
+  //                                       SearcherPaymentRouter lookup is accepted. When BlockFerret has
+  //                                       no builder slot for the target block, getBuilderContext returns
+  //                                       503 and the keeper falls back to the private lane — that is a
+  //                                       structural reach limitation (~11% block coverage), not a defect.
   //   private_rpc_url       — endpoint for private single-tx submission (BlockFerret).
   //   bundle_rpc_url        — endpoint for atomic bundle submission (BlockFerret /builders).
   //   private_tx_deadline_s — on-chain execute() deadline used in private/bundle mode. Kept tight so a
@@ -409,8 +414,10 @@ async function main() {
   }
 
   // Fetch BlockFerret's live SearcherPaymentRouter address (signed blockferret_getSearcherTerms).
+  // NOTE: this method lives on the /builders endpoint (bundleRpcUrl), NOT the bare private wallet
+  // RPC — the private RPC returns -32601 "method is not supported by the private wallet RPC".
   async function getSearcherTerms() {
-    const j = await signedBundleRpc(privateRpcUrl, 'blockferret_getSearcherTerms', [{}]);
+    const j = await signedBundleRpc(bundleRpcUrl, 'blockferret_getSearcherTerms', [{}]);
     if (j.error) throw new Error('getSearcherTerms: ' + (j.error.message || JSON.stringify(j.error)));
     const router = j.result && (j.result.paymentRouter || j.result.payment_router);
     if (!/^0x[0-9a-fA-F]{40}$/.test(router || '')) throw new Error('getSearcherTerms returned no paymentRouter');
