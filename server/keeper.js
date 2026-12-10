@@ -155,7 +155,7 @@ function num(v, name, { min = -Infinity, max = Infinity, allowNull = false } = {
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 const nowIso = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
-const KEEPER_VERSION = 'v5.9.0';
+const KEEPER_VERSION = 'v5.10.0';
 
 // ════════════════════════════════════════════════════════════════════════════
 // MAIN
@@ -216,6 +216,10 @@ async function main() {
   //                                       no builder slot for the target block, getBuilderContext returns
   //                                       503 and the keeper falls back to the private lane — that is a
   //                                       structural reach limitation (~11% block coverage), not a defect.
+  //                                       v5.10.0: bundle submission now FANS OUT over a relay LIST
+  //                                       (see RELAYS below) — any relay accepting = success; if all
+  //                                       enabled relays fail, the keeper falls back to the private lane
+  //                                       unchanged. BlockFerret is currently the only enabled relay.
   //   private_rpc_url       — endpoint for private single-tx submission (BlockFerret).
   //   bundle_rpc_url        — endpoint for atomic bundle submission (BlockFerret /builders).
   //   private_tx_deadline_s — on-chain execute() deadline used in private/bundle mode. Kept tight so a
@@ -229,6 +233,29 @@ async function main() {
   }
   const privateRpcUrl   = CFG.private_rpc_url || CHAIN.submission.privateRpc;
   const bundleRpcUrl    = CFG.bundle_rpc_url  || CHAIN.submission.bundleRpc;
+  // v5.10.0 multi-relay bundle fan-out ENGINE. The single bundle endpoint is generalized into a
+  // relay LIST. The code-level DEFAULT (no config) is EXACTLY one relay = BlockFerret, which makes
+  // the fan-out reduce to v5.9.0's single-relay path byte-for-byte (today's logic run in a 1-element
+  // loop). If CFG.bundle_relays (array of {name,url,kind,needs_context,enabled}) is present it is used
+  // instead. Relay kinds:
+  //   'blockferret' — permissionless; uses builder-context (GET /v1/builder-context on privateRpcUrl)
+  //                   + getSearcherTerms (SearcherPaymentRouter) + executeAndPay, exactly as today.
+  //   'generic'/'vouch' — SKIP builder-context. These are DISABLED by default and NOT wired for a live
+  //                   fire: Vouch (builder.vouch.run / its orderflow hub) is ALLOWLISTED and uses a
+  //                   DIFFERENT validator payment model than BlockFerret's SearcherPaymentRouter, so a
+  //                   BlockFerret-built bundle is NOT automatically valid there. Enabling a 2nd relay
+  //                   requires (a) the user onboarding the bundle-signing identity with Vouch AND (b) a
+  //                   validated payment-path change — a SEPARATE future one-category change. BlockFerret
+  //                   is currently the ONLY permissionless/active PulseChain relay.
+  const RELAYS = (Array.isArray(CFG.bundle_relays) && CFG.bundle_relays.length)
+    ? CFG.bundle_relays.map(x => ({
+        name:         String(x.name || 'relay'),
+        url:          String(x.url || bundleRpcUrl),
+        kind:         String(x.kind || 'blockferret').toLowerCase(),
+        needsContext: x.needs_context !== false,
+        enabled:      x.enabled !== false,
+      }))
+    : [{ name: 'blockferret', url: bundleRpcUrl, kind: 'blockferret', needsContext: true, enabled: true }];
   const privateTxDeadlineS = num(CFG.private_tx_deadline_s ?? 30, 'private_tx_deadline_s', { min: 5, max: 1800 });
   // v5.5.0 bundle-mode knobs:
   //   bundle_tip_bps  — the builder tip as a fraction of realized profit, in basis points. This is
@@ -416,8 +443,8 @@ async function main() {
   // Fetch BlockFerret's live SearcherPaymentRouter address (signed blockferret_getSearcherTerms).
   // NOTE: this method lives on the /builders endpoint (bundleRpcUrl), NOT the bare private wallet
   // RPC — the private RPC returns -32601 "method is not supported by the private wallet RPC".
-  async function getSearcherTerms() {
-    const j = await signedBundleRpc(bundleRpcUrl, 'blockferret_getSearcherTerms', [{}]);
+  async function getSearcherTerms(url = bundleRpcUrl) {
+    const j = await signedBundleRpc(url, 'blockferret_getSearcherTerms', [{}]);
     if (j.error) throw new Error('getSearcherTerms: ' + (j.error.message || JSON.stringify(j.error)));
     const router = j.result && (j.result.paymentRouter || j.result.payment_router);
     if (!/^0x[0-9a-fA-F]{40}$/.test(router || '')) throw new Error('getSearcherTerms returned no paymentRouter');
@@ -459,7 +486,7 @@ async function main() {
 
   // Submit the signed raw tx as an atomic bundle for the next `nBlocks` target blocks.
   // Returns { txHash, accepted }. Throws only if NO target block accepted the bundle.
-  async function submitBundle(rawTx, targetBlock, nBlocks) {
+  async function submitBundle(rawTx, targetBlock, nBlocks, url = bundleRpcUrl) {
     const txHash = '0x' + Buffer.from(signer.keccak(Buffer.from(rawTx.replace(/^0x/, ''), 'hex'))).toString('hex');
     let accepted = 0, lastErr = null;
     for (let i = 0; i < nBlocks; i++) {
@@ -470,7 +497,7 @@ async function main() {
       try {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
-        const res = await fetch(bundleRpcUrl, {
+        const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Flashbots-Signature': header },
           body, signal: ctrl.signal,
@@ -981,35 +1008,65 @@ async function main() {
       // longer drops a detected arb. If it still fails, fall back to PRIVATE submission — NEVER the
       // public mempool — so MEV/front-run protection is preserved.
       const packed = legsOf(r).map(E.packLeg);
+      // v5.10.0: per-relay submit. For kind:'blockferret' this is EXACTLY the v5.9.0 single-relay flow
+      // (builder-context + searcher-terms + executeAndPay + sign + eth_sendBundle). For kind:'generic'/
+      // 'vouch' it would skip builder-context — but those are a framework stub, never enabled by default
+      // (see RELAYS). Each relay signs its own rawTx with the SAME nonce; only one tx per nonce can ever
+      // mine, so fanning the same nonce to multiple builders is safe (losing bundles simply go stale).
+      const submitToRelay = async (relay) => {
+        if (relay.kind !== 'blockferret') {
+          // ── STUB — NOT a live path ──────────────────────────────────────────────────────────────
+          // Vouch Builder / Orderflow Hub are ALLOWLISTED and use a DIFFERENT validator payment model
+          // than BlockFerret's SearcherPaymentRouter, so a BlockFerret-built executeAndPay bundle is NOT
+          // automatically valid for Vouch. Enabling this relay requires (a) the user onboarding the
+          // bundle-signing identity with the Vouch team AND (b) a validated payment-path change (a
+          // separate future one-category change). Until both are done this relay stays disabled.
+          throw new Error(`relay ${relay.name}: kind="${relay.kind}" is a framework stub — Vouch onboarding + validated payment-path change required (not wired)`);
+        }
+        // blockferret always needs per-block builder context (relay.needsContext=true). A future
+        // generic/vouch relay (relay.needsContext=false) would skip this — but that path is a stub
+        // and throws above, so builder-context is always fetched for the only enabled kind today.
+        const ctx = await getBuilderContext();              // { targetBlock, parentHash, validatorRecipient }
+        const router = await getSearcherTerms(relay.url);   // live SearcherPaymentRouter address
+        // paymentId: nonzero, unique per fire (keccak of signer:targetBlock:nonce).
+        const pidSeed = `arb-me-now:${sk.address}:${ctx.targetBlock}:${nonce}`;
+        const paymentId = '0x' + Buffer.from(signer.keccak(Buffer.from(pidSeed, 'utf8'))).toString('hex');
+        const sendCalldata = encodeExecuteAndPay(
+          packed, built.amountIn, built.minProfit, built.deadline,
+          router, paymentId, ctx.targetBlock, ctx.parentHash, ctx.validatorRecipient);
+        const rawTx = sk.signLegacyTx({ nonce, gasPrice, gasLimit, to: executor, value: 0n, data: sendCalldata, chainId: CHAIN_ID });
+        const res = await submitBundle(rawTx, ctx.targetBlock, bundleBlocks, relay.url);
+        return { relay, txHash: res.txHash, accepted: res.accepted, router, targetBlock: ctx.targetBlock };
+      };
+      const activeRelays = RELAYS.filter(x => x.enabled);
       let bundleErr = null;
       for (let attempt = 1; attempt <= bundleMaxRetries + 1; attempt++) {
-        try {
-          const ctx = await getBuilderContext();         // { targetBlock, parentHash, validatorRecipient }
-          const router = await getSearcherTerms();        // live SearcherPaymentRouter address
-          // paymentId: nonzero, unique per fire (keccak of signer:targetBlock:nonce).
-          const pidSeed = `arb-me-now:${sk.address}:${ctx.targetBlock}:${nonce}`;
-          const paymentId = '0x' + Buffer.from(signer.keccak(Buffer.from(pidSeed, 'utf8'))).toString('hex');
-          const sendCalldata = encodeExecuteAndPay(
-            packed, built.amountIn, built.minProfit, built.deadline,
-            router, paymentId, ctx.targetBlock, ctx.parentHash, ctx.validatorRecipient);
-          const rawTx = sk.signLegacyTx({ nonce, gasPrice, gasLimit, to: executor, value: 0n, data: sendCalldata, chainId: CHAIN_ID });
-          const res = await submitBundle(rawTx, ctx.targetBlock, bundleBlocks);
-          txHash = res.txHash;
-          bundleAccepted = res.accepted;
-          modeLabel = `bundle (${bundleRpcUrl})`;
-          console.log(`           → BUNDLED ${txHash} via ${modeLabel} — tip ${bundleTipBps}bps (on-chain), target blocks ${ctx.targetBlock}..${ctx.targetBlock + BigInt(bundleBlocks - 1)} (${bundleAccepted}/${bundleBlocks} accepted, router ${router})`);
+        // Fan out to every enabled relay in parallel; ANY acceptance = success. With the default
+        // 1-element RELAYS list this reduces to the v5.9.0 single-relay submit, byte-for-byte.
+        const settled = await Promise.allSettled(activeRelays.map(relay => submitToRelay(relay)));
+        const wins = settled.filter(s => s.status === 'fulfilled').map(s => s.value);
+        if (wins.length) {
+          const win = wins[0];                 // report the first accepting relay (nonce can mine once)
+          txHash = win.txHash;
+          bundleAccepted = win.accepted;
+          const winNames = wins.map(w => w.relay.name).join('+');
+          modeLabel = wins.length > 1 ? `bundle (${winNames})` : `bundle (${win.relay.name} ${win.relay.url})`;
+          const multiNote = wins.length > 1 ? ` [${wins.length} relays accepted: ${winNames}]` : '';
+          console.log(`           → BUNDLED ${txHash} via ${modeLabel} — tip ${bundleTipBps}bps (on-chain), target blocks ${win.targetBlock}..${win.targetBlock + BigInt(bundleBlocks - 1)} (${bundleAccepted}/${bundleBlocks} accepted, router ${win.router})${multiNote}`);
           bundleErr = null;
           break;
-        } catch (e) {
-          bundleErr = e;
-          if (isTransientErr(e.message) && attempt <= bundleMaxRetries) {
-            const backoff = bundleRetryBackoffMs * attempt;   // linear: 300ms, 600ms, ...
-            console.warn(`           → bundle attempt ${attempt}/${bundleMaxRetries + 1} failed (${e.message}); retrying in ${backoff}ms`);
-            await sleep(backoff);
-            continue;
-          }
-          break;   // non-transient, or out of retries → drop out to the fallback
         }
+        // Every enabled relay failed this attempt — summarize the per-relay reasons for the log.
+        const reasons = settled.map((s, i) => `${activeRelays[i].name}: ${(s.reason && s.reason.message) || s.reason}`).join('; ');
+        bundleErr = new Error(reasons);
+        const allTransient = settled.every(s => isTransientErr(s.reason && s.reason.message));
+        if (allTransient && attempt <= bundleMaxRetries) {
+          const backoff = bundleRetryBackoffMs * attempt;   // linear: 300ms, 600ms, ...
+          console.warn(`           → bundle attempt ${attempt}/${bundleMaxRetries + 1} failed (${reasons}); retrying in ${backoff}ms`);
+          await sleep(backoff);
+          continue;
+        }
+        break;   // a non-transient failure, or out of retries → drop out to the fallback
       }
       // v5.6.0: bundle still failed after all attempts → fall back to PRIVATE submission using the
       // regular execute() calldata (private RPC only, never the public mempool). submitBundle only
@@ -1185,6 +1242,7 @@ async function main() {
   if (effectiveMode === 'bundle') {
     console.log(`  Submission  : 📦 BUNDLE (${bundleRpcUrl}) — eth_sendBundle, atomic, out of public mempool`);
     console.log(`                tip ${bundleTipBps}bps of realized profit (paid on-chain to BlockFerret SearcherPaymentRouter, AFTER minProfit guard) | ${bundleBlocks}-block target window | tx deadline +${effectiveDeadlineS}s (non-included expires harmlessly, $0)`);
+    console.log(`  Relays      : ${RELAYS.map(x => `${x.name} [${x.kind}]${x.enabled ? '' : ' (disabled)'}`).join(', ')} — fan-out over ${RELAYS.filter(x => x.enabled).length} active (any accept = success; all fail → private fallback)`);
   } else if (effectiveMode === 'private') {
     console.log(`  Submission  : 🔒 PRIVATE (${privateRpcUrl}) — out of public mempool, anti-front-run | tx deadline +${effectiveDeadlineS}s (non-included expires harmlessly)`);
   } else {
