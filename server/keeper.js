@@ -2,6 +2,20 @@
 /**
  * Arb-Me-Now v5.5.0 — Keeper (simulate-first, guarded live pilot + MEV protection)
  * ════════════════════════════════════════════════════════════════════════════
+ * v5.11.0 "Fallback Tuning" (Fix C) — improve attempt success on the bundle→private
+ *   fallback path (the lane used when every bundle relay is down):
+ *   • WINDOW-AWARE: skip the private fallback entirely if < min_fallback_window_s of
+ *     the on-chain deadline remains — a tx that can't land before its deadline just
+ *     expires late, wasting a send. Logged as a clean skip instead.
+ *   • PRIORITY BUMP: the private lane is a race (not every-block), so the fallback
+ *     bids fallback_gas_priority_mult × base (default max(gas_priority_mult,1.5)),
+ *     capped at max_gas_price_gwei and re-checked against max_gas_frac_of_edge. If
+ *     the bump would eat the edge, it falls back at the original base bid (never
+ *     skips a profitable fallback, never breaches the guard).
+ *   • FRESH WINDOW: the fallback rebuilds its calldata with a full fresh deadline
+ *     from send-time (the build-time deadline was partly consumed by bundle retries),
+ *     giving it its whole intended window to land. BlockFerret bundle path unchanged.
+ *
  * v5.5.0 "Bundle Submission Mode":
  *   • BUNDLE IS NOW FULLY FUNCTIONAL: submission_mode="bundle" builds the
  *     executeAndPay() variant of the arb tx — which pays BlockFerret's
@@ -155,7 +169,7 @@ function num(v, name, { min = -Infinity, max = Infinity, allowNull = false } = {
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 const nowIso = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
-const KEEPER_VERSION = 'v5.10.0';
+const KEEPER_VERSION = 'v5.11.0';
 
 // ════════════════════════════════════════════════════════════════════════════
 // MAIN
@@ -274,6 +288,19 @@ async function main() {
   //   is not dropped on a momentary relay outage. Defaults apply when the keys are absent.
   const bundleMaxRetries    = num(CFG.bundle_max_retries ?? 2, 'bundle_max_retries', { min: 0, max: 5 });
   const bundleRetryBackoffMs = num(CFG.bundle_retry_backoff_ms ?? 300, 'bundle_retry_backoff_ms', { min: 0, max: 5000 });
+  // v5.11.0 fallback tuning (Fix C) — make the bundle→private fallback smarter so a detected arb
+  //   has a better shot at actually LANDING instead of being surrendered or expiring late:
+  //   fallback_gas_priority_mult — priority-gas multiple used ONLY for the private fallback tx (the
+  //                     private lane is a race — not every-block — so we bid a touch harder than the
+  //                     base gas_priority_mult to win inclusion). Capped at max_gas_price_gwei, and
+  //                     re-checked against max_gas_frac_of_edge; if the bumped bid would eat the edge
+  //                     we fall back at the original (already-guard-approved) base bid instead. Default
+  //                     max(gas_priority_mult, 1.5).
+  //   min_fallback_window_s — do NOT send the private fallback if fewer than this many seconds of the
+  //                     on-chain deadline window remain (a tx that cannot land before its deadline just
+  //                     expires — wasting a send). Below the floor we log a clean skip instead. Default 8.
+  const fallbackGasPriorityMult = num(CFG.fallback_gas_priority_mult ?? Math.max(gasPriorityMult, 1.5), 'fallback_gas_priority_mult', { min: 1, max: 5 });
+  const minFallbackWindowS      = num(CFG.min_fallback_window_s ?? 8, 'min_fallback_window_s', { min: 0, max: 120 });
   // The deadline baked into the execute()/executeAndPay() calldata depends on the active mode.
   const effectiveDeadlineS = (submissionMode === 'public') ? txDeadlineS : privateTxDeadlineS;
 
@@ -1073,8 +1100,38 @@ async function main() {
       // throws when accepted===0 (bundle txs were relay-rejected, never broadcast), so reusing the
       // same nonce for the fallback tx is safe — the bundle attempt can never mine.
       if (bundleErr) {
-        console.warn(`           → bundle relay unavailable after ${bundleMaxRetries + 1} attempt(s) (${bundleErr.message}); falling back to PRIVATE submission (out of public mempool)`);
-        const rawTx = sk.signLegacyTx({ nonce, gasPrice, gasLimit, to: executor, value: 0n, data: built.calldata, chainId: CHAIN_ID });
+        // v5.11.0 Fix C — (1) window-aware: don't send a fallback that can't land before its deadline.
+        const nowSec = Math.floor(Date.now() / 1000);
+        const secsLeft = Number(built.deadline) - nowSec;
+        if (secsLeft < minFallbackWindowS) {
+          console.warn(`           → bundle failed (${bundleErr.message}) AND only ${secsLeft}s deadline window left (< ${minFallbackWindowS}s floor); SKIPPING private fallback (would expire late)`);
+          logRow(['ok', simNetUsd.toFixed(4), 'skip', '', '', `bundle_failed_no_fallback_window:${bundleErr.message}`]);
+          return;
+        }
+        // v5.11.0 Fix C — (3) widen inclusion window: rebuild the fallback calldata with a FRESH full
+        // deadline from NOW (the build-time deadline was partly consumed by the bundle retries), so the
+        // fallback gets its whole intended window to land. encodeExecute mirrors buildCalldata() exactly.
+        const fbDeadline = BigInt(nowSec + Math.round(effectiveDeadlineS));
+        const fbCalldata = E.encodeExecute(packed, built.amountIn, built.minProfit, fbDeadline);
+        // v5.11.0 Fix C — (2) bump the priority bid for the private race, capped at the ceiling.
+        let fbGasPrice = (baseGasPrice * BigInt(Math.round(fallbackGasPriorityMult * 1000))) / 1000n;
+        if (maxGasPriceGwei != null) {
+          const capWei = BigInt(Math.round(maxGasPriceGwei * 1e9));
+          if (fbGasPrice > capWei) fbGasPrice = capWei;
+        }
+        // Re-run the gas-vs-edge guard against the BUMPED bid. If the bump would eat the edge, fall back
+        // at the original base gasPrice instead (already guard-approved earlier) — never skip a
+        // profitable fallback purely because of the bump, and never let the bump breach the guard.
+        let fbMult = fallbackGasPriorityMult;
+        const fbGasUsd = (wplsPrice != null) ? (Number(gasEst * fbGasPrice) / 1e18) * wplsPrice : null;
+        if (fbGasUsd != null && simProfUsd != null && simProfUsd > 0 && fbGasUsd > maxGasFracOfEdge * simProfUsd) {
+          fbGasPrice = gasPrice;      // revert to the base (already-approved) bid
+          fbMult = gasPriorityMult;
+          console.warn(`           → fallback bid ${fallbackGasPriorityMult}× would eat the edge (gas ${fmtUsd(fbGasUsd)} > ${(maxGasFracOfEdge * 100).toFixed(0)}% of ${fmtUsd(simProfUsd)}); using base ${gasPriorityMult}× for the fallback`);
+        }
+        const fbBidGwei = (Number(fbGasPrice) / 1e9).toFixed(0);
+        console.warn(`           → bundle relay unavailable after ${bundleMaxRetries + 1} attempt(s) (${bundleErr.message}); falling back to PRIVATE submission (out of public mempool), ${secsLeft}s window, bid ${fbBidGwei} gwei (${fbMult}×)`);
+        const rawTx = sk.signLegacyTx({ nonce, gasPrice: fbGasPrice, gasLimit, to: executor, value: 0n, data: fbCalldata, chainId: CHAIN_ID });
         const j = await postJsonRpc(privateRpcUrl, 'eth_sendRawTransaction', [rawTx]);
         if (j.error) {
           // Both the bundle relay AND the private fallback failed → let it throw, so the sendLive
@@ -1085,8 +1142,8 @@ async function main() {
         sentMode = 'private';
         fallbackNote = 'bundle_failed_fallback_private:' + bundleErr.message;
         modeLabel = `private-fallback (${privateRpcUrl})`;
-        console.log(`           → FALLBACK SENT ${txHash} via ${modeLabel} (nonce ${nonce}, gas ${gasLimit}, bid ${bidGwei} gwei) — bundle relay was down (${bundleErr.message})`);
-        await notify(`⚠️ <b>Bundle relay down — fell back to PRIVATE submission</b>\n${bundleErr.message}\n${routeStr(r)}\n🔒 out of public mempool (MEV/front-run protection preserved)\n<code>${txHash}</code>`);
+        console.log(`           → FALLBACK SENT ${txHash} via ${modeLabel} (nonce ${nonce}, gas ${gasLimit}, bid ${fbBidGwei} gwei = ${fbMult}×, fresh ${effectiveDeadlineS}s window) — bundle relay was down (${bundleErr.message})`);
+        await notify(`⚠️ <b>Bundle relay down — fell back to PRIVATE submission</b>\n${bundleErr.message}\n${routeStr(r)}\nbid ${fbBidGwei} gwei (${fbMult}×) | fresh ${effectiveDeadlineS}s window\n🔒 out of public mempool (MEV/front-run protection preserved)\n<code>${txHash}</code>`);
       }
     } else {
       // v5.4.0: public mempool / private RPC — execute() calldata, routed by submission mode.
@@ -1243,6 +1300,7 @@ async function main() {
     console.log(`  Submission  : 📦 BUNDLE (${bundleRpcUrl}) — eth_sendBundle, atomic, out of public mempool`);
     console.log(`                tip ${bundleTipBps}bps of realized profit (paid on-chain to BlockFerret SearcherPaymentRouter, AFTER minProfit guard) | ${bundleBlocks}-block target window | tx deadline +${effectiveDeadlineS}s (non-included expires harmlessly, $0)`);
     console.log(`  Relays      : ${RELAYS.map(x => `${x.name} [${x.kind}]${x.enabled ? '' : ' (disabled)'}`).join(', ')} — fan-out over ${RELAYS.filter(x => x.enabled).length} active (any accept = success; all fail → private fallback)`);
+    console.log(`  Fallback    : private bid ${fallbackGasPriorityMult}× base (vs ${gasPriorityMult}× normal, capped + edge-guarded) | fresh +${effectiveDeadlineS}s window | skip if <${minFallbackWindowS}s window left [Fix C v5.11.0]`);
   } else if (effectiveMode === 'private') {
     console.log(`  Submission  : 🔒 PRIVATE (${privateRpcUrl}) — out of public mempool, anti-front-run | tx deadline +${effectiveDeadlineS}s (non-included expires harmlessly)`);
   } else {
