@@ -4,6 +4,8 @@
 
 No install · No server · No API keys · Just open the live page.
 
+**Versioning (two independent tracks):** Browser scanner / site **v5.1.2** · Keeper engine (`server/keeper.js`) **v5.10.0** — the scanner and the server-side keeper are versioned separately. See the **Changelog** below for keeper releases (latest: v5.10.0 multi-relay bundle fan-out).
+
 🔗 **[Launch the scanner →](https://cryptales.github.io/Arb-Me-Now/)**
 
 ---
