@@ -2,6 +2,22 @@
 /**
  * Arb-Me-Now v5.5.0 — Keeper (simulate-first, guarded live pilot + MEV protection)
  * ════════════════════════════════════════════════════════════════════════════
+ * v5.12.0 "Vouch Relay ACTIVATED" — the multi-relay fan-out (v5.10.0) now fires to
+ *   THREE live relays by default instead of BlockFerret alone:
+ *   • VOUCH DIRECT (builder.vouch.run) + VOUCH ORDERFLOW HUB (…/orderflow/), both
+ *     ALLOWLISTED for our bundle-signing identity (0xf721…C8b9). Each detected arb is
+ *     fanned out in parallel to blockferret + vouch + vouch-hub; ANY acceptance wins.
+ *   • PAYMENT MODEL: Vouch credits a bundle by the value delivered to block.coinbase,
+ *     which INCLUDES the tx priority fee. The deployed ArbExecutor has no coinbase
+ *     path, so the Vouch relays submit PLAIN execute() calldata (profit stays in the
+ *     contract) and the keeper's existing priority-fee gas bid IS the Vouch payment —
+ *     NO builder-context, NO getSearcherTerms, NO executeAndPay, NO contract redeploy.
+ *   • SAFETY: all relays sign with the SAME nonce → mutual exclusion (at most one tx
+ *     mines). BlockFerret's executeAndPay and Vouch's plain execute can never both
+ *     land; the on-chain minProfit guard reverts any stale landing for ~gas only. The
+ *     hub path (is_hub) sends no replacementUuid and never eth_cancelBundle. The
+ *     BlockFerret path and the v5.11.0 private fallback are UNCHANGED.
+ *
  * v5.11.0 "Fallback Tuning" (Fix C) — improve attempt success on the bundle→private
  *   fallback path (the lane used when every bundle relay is down):
  *   • WINDOW-AWARE: skip the private fallback entirely if < min_fallback_window_s of
@@ -169,7 +185,7 @@ function num(v, name, { min = -Infinity, max = Infinity, allowNull = false } = {
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 const nowIso = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
-const KEEPER_VERSION = 'v5.11.0';
+const KEEPER_VERSION = 'v5.12.0';
 
 // ════════════════════════════════════════════════════════════════════════════
 // MAIN
@@ -247,20 +263,25 @@ async function main() {
   }
   const privateRpcUrl   = CFG.private_rpc_url || CHAIN.submission.privateRpc;
   const bundleRpcUrl    = CFG.bundle_rpc_url  || CHAIN.submission.bundleRpc;
-  // v5.10.0 multi-relay bundle fan-out ENGINE. The single bundle endpoint is generalized into a
-  // relay LIST. The code-level DEFAULT (no config) is EXACTLY one relay = BlockFerret, which makes
-  // the fan-out reduce to v5.9.0's single-relay path byte-for-byte (today's logic run in a 1-element
-  // loop). If CFG.bundle_relays (array of {name,url,kind,needs_context,enabled}) is present it is used
-  // instead. Relay kinds:
-  //   'blockferret' — permissionless; uses builder-context (GET /v1/builder-context on privateRpcUrl)
-  //                   + getSearcherTerms (SearcherPaymentRouter) + executeAndPay, exactly as today.
-  //   'generic'/'vouch' — SKIP builder-context. These are DISABLED by default and NOT wired for a live
-  //                   fire: Vouch (builder.vouch.run / its orderflow hub) is ALLOWLISTED and uses a
-  //                   DIFFERENT validator payment model than BlockFerret's SearcherPaymentRouter, so a
-  //                   BlockFerret-built bundle is NOT automatically valid there. Enabling a 2nd relay
-  //                   requires (a) the user onboarding the bundle-signing identity with Vouch AND (b) a
-  //                   validated payment-path change — a SEPARATE future one-category change. BlockFerret
-  //                   is currently the ONLY permissionless/active PulseChain relay.
+  // v5.12.0 multi-relay bundle fan-out ENGINE with Vouch ACTIVATED. The single bundle endpoint is
+  // generalized into a relay LIST, and the keeper fans each detected arb out to EVERY enabled relay in
+  // parallel. All relays sign their rawTx with the SAME nonce, so only one tx per nonce can ever mine —
+  // losing bundles simply go stale (mutual exclusion; no double-spend risk). If CFG.bundle_relays
+  // (array of {name,url,kind,needs_context,enabled,is_hub}) is present it overrides the default below.
+  // Relay kinds:
+  //   'blockferret' — permissionless; builder-context (GET /v1/builder-context on privateRpcUrl)
+  //                   + getSearcherTerms (SearcherPaymentRouter) + executeAndPay() — pays the router out
+  //                   of realized profit, on-chain, AFTER the minProfit guard. Unchanged from v5.9.0.
+  //   'vouch'       — Vouch Builder (builder.vouch.run), ALLOWLISTED for our bundle-signing identity.
+  //                   Vouch credits a bundle by the value delivered to block.coinbase, which INCLUDES
+  //                   the tx priority fee — so we submit PLAIN execute() calldata (profit stays in the
+  //                   contract; the keeper's existing priority-fee gas bid IS the Vouch payment). NO
+  //                   builder-context, NO getSearcherTerms, NO executeAndPay. needs_context=false.
+  //   'vouch-hub'   — Vouch Orderflow Hub (builder.vouch.run/orderflow/): same plain-execute path, but
+  //                   the hub re-dispatches the bundle to multiple downstream builders. is_hub=true →
+  //                   never send a replacementUuid / eth_cancelBundle (the hub drops them).
+  // BlockFerret's executeAndPay() and Vouch's plain execute() share ONE nonce and can never BOTH mine;
+  // an on-chain minProfit guard reverts any stale landing for ~gas only (never capital). No redeploy.
   const RELAYS = (Array.isArray(CFG.bundle_relays) && CFG.bundle_relays.length)
     ? CFG.bundle_relays.map(x => ({
         name:         String(x.name || 'relay'),
@@ -268,8 +289,13 @@ async function main() {
         kind:         String(x.kind || 'blockferret').toLowerCase(),
         needsContext: x.needs_context !== false,
         enabled:      x.enabled !== false,
+        isHub:        x.is_hub === true,
       }))
-    : [{ name: 'blockferret', url: bundleRpcUrl, kind: 'blockferret', needsContext: true, enabled: true }];
+    : [
+        { name: 'blockferret', url: bundleRpcUrl,                           kind: 'blockferret', needsContext: true,  enabled: true, isHub: false },
+        { name: 'vouch',       url: 'https://builder.vouch.run',            kind: 'vouch',       needsContext: false, enabled: true, isHub: false },
+        { name: 'vouch-hub',   url: 'https://builder.vouch.run/orderflow/', kind: 'vouch',       needsContext: false, enabled: true, isHub: true  },
+      ];
   const privateTxDeadlineS = num(CFG.private_tx_deadline_s ?? 30, 'private_tx_deadline_s', { min: 5, max: 1800 });
   // v5.5.0 bundle-mode knobs:
   //   bundle_tip_bps  — the builder tip as a fraction of realized profit, in basis points. This is
@@ -1035,24 +1061,39 @@ async function main() {
       // longer drops a detected arb. If it still fails, fall back to PRIVATE submission — NEVER the
       // public mempool — so MEV/front-run protection is preserved.
       const packed = legsOf(r).map(E.packLeg);
-      // v5.10.0: per-relay submit. For kind:'blockferret' this is EXACTLY the v5.9.0 single-relay flow
-      // (builder-context + searcher-terms + executeAndPay + sign + eth_sendBundle). For kind:'generic'/
-      // 'vouch' it would skip builder-context — but those are a framework stub, never enabled by default
-      // (see RELAYS). Each relay signs its own rawTx with the SAME nonce; only one tx per nonce can ever
-      // mine, so fanning the same nonce to multiple builders is safe (losing bundles simply go stale).
+      // v5.12.0: per-relay submit. For kind:'blockferret' this is EXACTLY the v5.9.0 single-relay flow
+      // (builder-context + searcher-terms + executeAndPay + sign + eth_sendBundle). For kind:'vouch'
+      // (direct or hub) it skips builder-context/searcher-terms and submits PLAIN execute() calldata —
+      // the priority-fee gas bid IS the Vouch coinbase payment. Each relay signs its own rawTx with the
+      // SAME nonce; only one tx per nonce can ever mine, so fanning the same nonce to multiple builders
+      // is safe (losing bundles simply go stale).
       const submitToRelay = async (relay) => {
-        if (relay.kind !== 'blockferret') {
-          // ── STUB — NOT a live path ──────────────────────────────────────────────────────────────
-          // Vouch Builder / Orderflow Hub are ALLOWLISTED and use a DIFFERENT validator payment model
-          // than BlockFerret's SearcherPaymentRouter, so a BlockFerret-built executeAndPay bundle is NOT
-          // automatically valid for Vouch. Enabling this relay requires (a) the user onboarding the
-          // bundle-signing identity with the Vouch team AND (b) a validated payment-path change (a
-          // separate future one-category change). Until both are done this relay stays disabled.
-          throw new Error(`relay ${relay.name}: kind="${relay.kind}" is a framework stub — Vouch onboarding + validated payment-path change required (not wired)`);
+        if (relay.kind === 'vouch') {
+          // ── Vouch Builder / Orderflow Hub (LIVE, v5.12.0) ────────────────────────────────────────
+          // Vouch credits a bundle by the value delivered to block.coinbase, which INCLUDES the tx
+          // priority fee. Our deployed ArbExecutor has NO coinbase-payment path, so we submit the SAME
+          // PLAIN execute() calldata the private fallback uses — profit stays in the contract and the
+          // keeper's existing priority-fee gas bid IS the payment Vouch sees. NO builder-context, NO
+          // getSearcherTerms, NO executeAndPay. Same nonce as every other relay → mutual exclusion.
+          const bn = await rpcRaw('eth_blockNumber', []);
+          if (bn.error) throw new Error('eth_blockNumber: ' + (bn.error.message || JSON.stringify(bn.error)));
+          const targetBlock = BigInt(bn.result) + 1n;       // next block; submitBundle covers N blocks
+          const sendCalldata = E.encodeExecute(packed, built.amountIn, built.minProfit, built.deadline);
+          const rawTx = sk.signLegacyTx({ nonce, gasPrice, gasLimit, to: executor, value: 0n, data: sendCalldata, chainId: CHAIN_ID });
+          // submitBundle signs the X-Flashbots-Signature identity header per block and treats an HTTP-200
+          // response with no JSON-RPC error as accepted. For the hub that means the bundle entered its
+          // dispatch (it returns a bundleHash/jobId synchronously); a hub dedup (-32002) or a rejection
+          // surfaces as accepted===0 → throws → this relay fails for the attempt (other relays / the
+          // private fallback cover it). isHub carries no replacementUuid and never eth_cancelBundle.
+          const res = await submitBundle(rawTx, targetBlock, bundleBlocks, relay.url);
+          return { relay, txHash: res.txHash, accepted: res.accepted, router: '(coinbase priority-fee)', targetBlock };
         }
-        // blockferret always needs per-block builder context (relay.needsContext=true). A future
-        // generic/vouch relay (relay.needsContext=false) would skip this — but that path is a stub
-        // and throws above, so builder-context is always fetched for the only enabled kind today.
+        if (relay.kind !== 'blockferret') {
+          throw new Error(`relay ${relay.name}: kind="${relay.kind}" is not a wired relay kind (expected blockferret | vouch)`);
+        }
+        // blockferret always needs per-block builder context (relay.needsContext=true). The vouch kind
+        // (relay.needsContext=false) returns above before reaching here, so builder-context is fetched
+        // only for blockferret.
         const ctx = await getBuilderContext();              // { targetBlock, parentHash, validatorRecipient }
         const router = await getSearcherTerms(relay.url);   // live SearcherPaymentRouter address
         // paymentId: nonzero, unique per fire (keccak of signer:targetBlock:nonce).
