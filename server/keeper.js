@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 /**
- * Arb-Me-Now v5.13.2 — Keeper (simulate-first, guarded live pilot + MEV protection)
+ * Arb-Me-Now v5.14.0 — Keeper (simulate-first, guarded live pilot + MEV protection)
  * ════════════════════════════════════════════════════════════════════════════
+ * v5.14.0 "Public Shot": bundles cannot reach blocks a validator builds itself, so when BlockFerret's
+ *   builder-context says the next block is validator-built, one extra copy of the trade (same nonce) goes
+ *   to the public mempool with a small flat fee. It has its own fee cap per UTC day, saved to disk so a
+ *   restart cannot reset it, and its reverts do not trip the bundle circuit breaker.
  * v5.13.2: relay calls time out after 3 s (was 8 s) so one hung relay cannot delay the next block's
  *   scan, and each relay's reply time and the true send time are logged. Bids and limits unchanged.
  * v5.13.0 "First Block" — 31 bundles accepted, 0 landed (2026-12-18..30): edges live ONE block, we
@@ -197,7 +201,7 @@ function num(v, name, { min = -Infinity, max = Infinity, allowNull = false } = {
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 const nowIso = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
-const KEEPER_VERSION = 'v5.13.2';
+const KEEPER_VERSION = 'v5.14.0';
 
 // ════════════════════════════════════════════════════════════════════════════
 // MAIN
@@ -322,6 +326,14 @@ async function main() {
   const bundleTipBps    = num(CFG.bundle_tip_bps ?? 1000, 'bundle_tip_bps', { min: 0, max: 5000 });
   const bundleBlocks    = num(CFG.bundle_blocks ?? 2, 'bundle_blocks', { min: 1, max: 10 });
   const bundleBidFrac   = num(CFG.bundle_bid_frac_of_edge ?? 0.45, 'bundle_bid_frac_of_edge', { min: 0, max: 0.95 });
+  // v5.14.0 public shot (bundle mode only; off unless enabled in config):
+  //   public_shot_fee_usd        — most one shot can burn: fee is priced on the full gas limit.
+  //   public_shot_daily_cap_usd  — all gas paid by public shots per UTC day, wins included.
+  //   public_shot_max_slot_age_s — do not send later than this into the 10 s slot.
+  const publicShotOn     = CFG.public_shot_enabled === true;
+  const publicShotFeeUsd = num(CFG.public_shot_fee_usd ?? 0.10, 'public_shot_fee_usd', { min: 0.001, max: 5 });
+  const publicShotCapUsd = num(CFG.public_shot_daily_cap_usd ?? 1, 'public_shot_daily_cap_usd', { min: 0, max: 100 });
+  const publicShotMaxAge = num(CFG.public_shot_max_slot_age_s ?? 8, 'public_shot_max_slot_age_s', { min: 1, max: 10 });
   // v5.6.0 resilient fire path: on a TRANSIENT bundle-relay failure (HTTP 5xx/429/network/
   //   timeout) retry the bundle pre-flight+submit this many extra times (total attempts =
   //   bundle_max_retries + 1), with a short linear backoff. If the bundle path STILL fails,
@@ -540,6 +552,17 @@ async function main() {
     return { targetBlock: BigInt(bn), parentHash, validatorRecipient };
   }
 
+  // v5.14.0: who builds the next block? 200 = relay-built, 503 "no current builder context" =
+  // validator-built. Anything else (outage, timeout) is 'unknown' and never triggers a public shot.
+  async function nextBlockLane() {
+    try {
+      const res = await fetch(new URL('/v1/builder-context', privateRpcUrl).toString(), { signal: AbortSignal.timeout(1500) });
+      const body = await res.text();
+      if (res.ok) return 'relay';
+      return res.status === 503 && /no current builder context/i.test(body) ? 'validator' : 'unknown';
+    } catch (e) { return 'unknown'; }
+  }
+
   // Build executeAndPay() calldata. Leg packing is identical to engine.encodeExecute (NOT modified).
   function encodeExecuteAndPay(packedLegs, amountIn, minProfit, deadline, router, paymentId, targetBlock, expectedParent, proposerRecipient) {
     const w = x => BigInt(x).toString(16).padStart(64, '0');
@@ -710,6 +733,32 @@ async function main() {
   // Live txs whose receipt didn't land inside receipt_wait_s — re-checked on later
   // cycles so col19/col20 never stay blank.
   const pendingTxs = [];
+
+  // ─── v5.14.0 public-shot ledger (survives restarts) ─────────────────────────
+  // spentUsd holds real gas paid plus the worst case of any shot still in flight.
+  const SHOT_FILE = path.join(__dirname, '.public_shots.json');
+  let shotFileBad = false;
+  function readShots() {
+    const day = new Date().toISOString().slice(0, 10);
+    try {
+      if (!fs.existsSync(SHOT_FILE)) return { day, spentUsd: 0, shots: 0, wins: 0, misses: 0 };
+      const j = JSON.parse(fs.readFileSync(SHOT_FILE, 'utf8'));
+      if (!Number.isFinite(j.spentUsd)) throw new Error('bad spentUsd');
+      return j.day === day ? j : { day, spentUsd: 0, shots: 0, wins: 0, misses: 0 };
+    } catch (e) { shotFileBad = true; return { day, spentUsd: publicShotCapUsd, shots: 0, wins: 0, misses: 0 }; }   // unreadable = no more shots today
+  }
+  function bookShot(day, usd, field) {
+    const s = readShots();
+    if (shotFileBad) throw new Error('.public_shots.json unreadable');
+    if (s.day === day) { s.spentUsd = Math.max(0, s.spentUsd + usd); if (field) s[field] = (s[field] || 0) + 1; }
+    fs.writeFileSync(SHOT_FILE + '.tmp', JSON.stringify(s)); fs.renameSync(SHOT_FILE + '.tmp', SHOT_FILE);
+    return s;
+  }
+  function logRowFor(scan, fields) {   // log against the block that fired, not whatever is being scanned now
+    const k = [curScan, curShadow]; curScan = scan; curShadow = null;
+    try { logRow(fields); } finally { [curScan, curShadow] = k; }
+  }
+  let curShot = null;                  // in-flight public shot; awaited before the cycle ends
 
   // ─── Route helpers ──────────────────────────────────────────────────────────
   const legsOf = r => (r.kind === 'tri' ? [r.legA, r.legB, r.legC] : [r.legA, r.legB]);
@@ -1025,6 +1074,7 @@ async function main() {
         logRow(['ok', simNetUsd.toFixed(4), 'live', '', '', 'send_error:' + e.message]);
         notify(`⚠️ <b>Keeper send failed</b>\n${routeStr(r)}\n${e.message}`);
       } finally {
+        if (curShot) { await curShot; curShot = null; }
         busy = false;
       }
       break;          // one execution attempt per cycle
@@ -1056,18 +1106,69 @@ async function main() {
     if (effectiveMode === 'bundle') {
       for (const x of RELAYS) if (x.enabled) fetch(x.url, { signal: AbortSignal.timeout(3000) }).then(r => r.arrayBuffer()).catch(() => {});
     }
+    const lane = publicShotOn && effectiveMode === 'bundle' ? nextBlockLane() : null;
     const [n, gp, blk, bal] = await Promise.all([
       rpcOk('eth_getTransactionCount', [signer.address, 'pending']),
       rpcOk('eth_gasPrice', []),
       rpcOk('eth_getBlockByNumber', ['latest', false]),
       rpcOk('eth_getBalance', [signer.address, 'latest']),
     ]);
-    return { nonce: BigInt(n), baseGasPrice: BigInt(gp), head: parseInt(blk.number, 16), headTs: parseInt(blk.timestamp, 16), balance: BigInt(bal) };
+    return { nonce: BigInt(n), baseGasPrice: BigInt(gp), head: parseInt(blk.number, 16), headTs: parseInt(blk.timestamp, 16), balance: BigInt(bal), lane };
+  }
+
+  // v5.14.0: one public-mempool copy of the trade, only when the next block is validator-built. Uses the
+  // SAME nonce as the bundles, so at most one version can ever mine. Never throws.
+  async function firePublicShot({ b, r, built, simNetUsd, c, wplsPrice, nonce, baseGasPrice, head, headTs, balance, lane, gasEst, scan }) {
+    const skip = why => console.log(`           → public shot skipped: ${why}`);
+    try {
+      const who = await lane;
+      if (who !== 'validator') return skip(who === 'relay' ? 'next block is relay-built (bundles cover it)' : 'could not tell who builds the next block');
+      if (!(wplsPrice > 0)) return skip('no PLS price');
+      if (head !== b) return skip(`chain moved on (scanned ${b}, head ${head})`);
+      if (pendingTxs.some(p => p.mode === 'public-shot')) return skip('an earlier shot is still unsettled');
+      const gasLimit = gasEst * 110n / 100n;
+      const gasPrice = BigInt(Math.floor(publicShotFeeUsd / wplsPrice * 1e9)) * 1000000000n / gasLimit;
+      if (gasPrice < baseGasPrice * 11n / 10n) return skip(`${fmtUsd(publicShotFeeUsd)} does not cover network gas`);
+      if (maxGasPriceGwei != null && gasPrice > BigInt(Math.round(maxGasPriceGwei * 1e9))) return skip('fee is above max_gas_price_gwei');
+      if (gasPrice * gasLimit > balance) return skip('keeper balance too low');
+      const worstUsd = Number(gasPrice * gasLimit) / 1e18 * wplsPrice;
+      const led = readShots();
+      if (led.spentUsd + worstUsd > publicShotCapUsd + 1e-6) return skip(`daily fee cap (${fmtUsd(led.spentUsd)} of ${fmtUsd(publicShotCapUsd)} used)`);
+      if (daily.lossUsd + worstUsd > maxDailyLossUsd) return skip('max_daily_loss_usd');
+      const age = Date.now() / 1000 - headTs;
+      if (age > publicShotMaxAge) return skip(`too late in the slot (${age.toFixed(1)}s)`);
+      // Valid in the very next block only: a later landing hits the deadline check first and burns little gas.
+      const deadline = BigInt(headTs + 10);
+      const data = E.encodeExecute(legsOf(r).map(E.packLeg), built.amountIn, built.minProfit, deadline);
+      const rawTx = signer.signLegacyTx({ nonce, gasPrice, gasLimit, to: executor, value: 0n, data, chainId: CHAIN_ID });
+      const txHash = '0x' + Buffer.from(signer.keccak(Buffer.from(rawTx.slice(2), 'hex'))).toString('hex');
+      const day = led.day;
+      bookShot(day, worstUsd);                       // reserve the worst case BEFORE broadcasting
+      const res = await Promise.all(rpcUrls.map(async url => {
+        try {
+          const j = await (await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_sendRawTransaction', params: [rawTx] }), signal: AbortSignal.timeout(RELAY_TIMEOUT_MS) })).json();
+          if (j.result || /already known|known transaction/i.test((j.error && j.error.message) || '')) return { ok: true };
+          return j.error ? { refused: true, why: j.error.message } : { why: 'no result' };
+        } catch (e) { return { why: e.message }; }
+      }));
+      if (res.every(x => x.refused)) {               // every node refused it, so nothing was broadcast
+        bookShot(day, -worstUsd);
+        return skip(`nodes refused it (${res.map(x => x.why).join('; ')})`);
+      }
+      try { bookShot(day, 0, 'shots'); } catch (e) { /* a counter must never stop us tracking a sent tx */ }
+      const okN = res.filter(x => x.ok).length;
+      console.log(`           → PUBLIC SHOT ${txHash} for validator-built block ${b + 1} — fee up to ${fmtUsd(worstUsd)}, sent slot+${age.toFixed(1)}s, ${okN}/${rpcUrls.length} nodes took it | today ${fmtUsd(readShots().spentUsd)} of ${fmtUsd(publicShotCapUsd)}`);
+      pendingTxs.push({ txHash, txHashes: [txHash], route: routeStr(r), venues: venuesStr(r), simNetUsd, gasUsdEst: worstUsd, wplsPrice, usdS: c.usdS,
+        mode: 'public-shot', deadline, targets: [b + 1], nonce, scan, shotDay: day, shotWorstUsd: worstUsd, ts: Date.now() });
+      logRowFor(scan, ['ok', simNetUsd.toFixed(4), 'live', txHash, 'pending', 'submitted;public-shot']);
+      notify(`🎯 <b>Public shot SENT</b>\n${routeStr(r)}\nblock ${b + 1} is validator-built | sim net ${fmtUsd(simNetUsd)} | fee up to ${fmtUsd(worstUsd)}\n<code>${txHash}</code>`);
+    } catch (e) { console.warn(`           → public shot error: ${e.message}`); }
   }
 
   async function sendLive({ b, r, built, simNetUsd, simProfUsd, c, wplsPrice, pre, gasReq }) {
     const sk = signer;
-    const { nonce, baseGasPrice, head, headTs, balance } = await pre;
+    const { nonce, baseGasPrice, head, headTs, balance, lane } = await pre;
     // An earlier fire has mined (nonce moved on) but is not booked yet: settle it first so the
     // daily-loss cap and circuit breaker see it before another bid goes out.
     if (pendingTxs.some(p => p.nonce != null && p.nonce < nonce)) {
@@ -1110,6 +1211,9 @@ async function main() {
     }
 
     const bidGwei = (Number(gasPrice) / 1e9).toFixed(0);
+
+    // v5.14.0: runs alongside the bundles; the caller awaits it once the bundles are answered.
+    if (lane) curShot = firePublicShot({ b, r, built, simNetUsd, c, wplsPrice, nonce, baseGasPrice, head, headTs, balance, lane, gasEst, scan: curScan });
 
     // ── Submission: public mempool / private RPC use execute(); bundle uses executeAndPay() ──
     let txHash, modeLabel, bundleAccepted = null;
@@ -1322,10 +1426,15 @@ async function main() {
     const kc = signer && signer.keccak;
     // v5.6.0: prefix the outcome err column with the fallback note when this fire fell back to
     // private submission, so the CSV records e.g. `bundle_failed_fallback_private:HTTP 503;success`.
-    const note = ctx.fallbackNote ? ctx.fallbackNote + ';' : '';
+    const isShot = ctx.mode === 'public-shot';
+    const note = (ctx.fallbackNote ? ctx.fallbackNote + ';' : '') + (isShot ? 'public-shot;' : '');
+    if (isShot) {               // swap the reserved worst case for the gas really paid
+      try { bookShot(ctx.shotDay, gasUsd - ctx.shotWorstUsd, ok ? 'wins' : 'misses'); }
+      catch (e) { console.warn(`           → public-shot ledger: ${e.message}`); }
+    }
 
     if (ok) {
-      consecutiveReverts = 0;   // a win clears the losing streak
+      if (!isShot) consecutiveReverts = 0;   // a win clears the losing streak
       // realized_usd = net on-chain result (Executed-event gross profit − actual gas spent).
       const realizedGross = decodeRealizedUsd(receipt, usdS, dec, kc);
       const realizedNet = realizedGross != null ? realizedGross - gasUsd : null;
@@ -1339,6 +1448,13 @@ async function main() {
     // Reverted on-chain (edge closed before inclusion): lost only gas. Count it toward the
     // daily-loss kill-switch and the consecutive-revert circuit breaker.
     daily.lossUsd += gasUsd;
+    if (isShot) {               // misses are expected here; the lane's own daily cap limits them
+      const s = readShots(), idx = parseInt(receipt.transactionIndex, 16), bn = parseInt(receipt.blockNumber, 16);
+      console.log(`           → PUBLIC SHOT MISSED ${txHash} block ${bn} (target ${ctx.targets[0]}) index ${idx}; cost ${fmtUsd(gasUsd)} | today ${fmtUsd(s.spentUsd)} of ${fmtUsd(publicShotCapUsd)}`);
+      logRow(['ok', simNetStr, 'live', txHash, (-gasUsd).toFixed(4), note + `reverted_onchain;block=${bn};idx=${idx}`]);
+      await notify(`➖ <b>Public shot missed</b> (someone got there first)\ncost ${fmtUsd(gasUsd)} | today ${fmtUsd(s.spentUsd)} of ${fmtUsd(publicShotCapUsd)}\n<code>${txHash}</code>`);
+      return;
+    }
     consecutiveReverts++;
     console.log(`           → REVERTED on-chain ${txHash} (edge closed; lost ~${fmtUsd(gasUsd)} gas) [consec ${consecutiveReverts}/${consecRevertLimit || '∞'}]`);
     logRow(['ok', simNetStr, 'live', txHash, (-gasUsd).toFixed(4), note + `reverted_onchain;consec=${consecutiveReverts}`]);
@@ -1369,10 +1485,15 @@ async function main() {
       // can no longer be included profitably (a late landing reverts on the expired
       // deadline). Treat it as EXPIRED harmlessly — never mined → no gas, no capital.
       const deadlinePassed = p.deadline != null && (Date.now() / 1000) > (Number(p.deadline) + 30);
-      const privateMode = p.mode && p.mode !== 'public';
+      const privateMode = p.mode && p.mode !== 'public' && p.mode !== 'public-shot';
       if (receipt) {
         console.log(`[${nowIso()}] resolving earlier pending live tx ${p.txHash}`);
         await resolveReceipt(receipt, p);
+      } else if (p.mode === 'public-shot' && deadlinePassed && await nonceUsed(p.nonce)) {
+        // Another version of this trade took the nonce, so the shot can never mine: release its reserve.
+        try { bookShot(p.shotDay, -p.shotWorstUsd); } catch (e) { console.warn(`public-shot ledger: ${e.message}`); }
+        console.log(`[${nowIso()}] public shot ${p.txHash} never mined (nonce used by another version); $0`);
+        logRow(['ok', p.simNetUsd != null ? Number(p.simNetUsd).toFixed(4) : '', 'live', p.txHash, 'expired', 'expired_not_included;public-shot']);
       } else if (privateMode && deadlinePassed) {
         const why = p.mode === 'bundle' ? await lossReason(p.targets) : '';
         console.warn(`[${nowIso()}] private/${p.mode} tx ${p.txHash} expired (deadline passed, never included) — harmless, no gas/capital lost${why ? ' | ' + why : ''}`);
@@ -1388,6 +1509,10 @@ async function main() {
     pendingTxs.length = 0;
     pendingTxs.push(...keep);
     curScan = liveScan; curShadow = liveShadow;
+  }
+
+  async function nonceUsed(nonce) {
+    try { return BigInt(await rpcOk('eth_getTransactionCount', [signer.address, 'latest'])) > nonce; } catch (e) { return false; }
   }
 
   // Was the first target block even built through the Vouch relay? If not, no private bundle could
@@ -1446,6 +1571,7 @@ async function main() {
     console.log(`  Relays      : ${RELAYS.map(x => `${x.name} [${x.kind}]${x.enabled ? '' : ' (disabled)'}`).join(', ')} — fan-out over ${RELAYS.filter(x => x.enabled).length} active (any accept = success; all fail → private fallback)`);
     console.log(`  Fallback    : private bid ${fallbackGasPriorityMult}× base (vs ${gasPriorityMult}× normal, capped + edge-guarded) | fresh +${effectiveDeadlineS}s window | skip if <${minFallbackWindowS}s window left [Fix C v5.11.0]`);
     console.log(`  Bundle bid  : ${(Math.min(bundleBidFrac, maxGasFracOfEdge) * 100).toFixed(0)}% of simulated edge (paid only if mined; capped by daily-loss allowance left + keeper balance) [v5.13.0]`);
+    console.log(`  Public shot : ${publicShotOn ? `ON — validator-built blocks only, up to ${fmtUsd(publicShotFeeUsd)} each, ${fmtUsd(publicShotCapUsd)}/day cap (${fmtUsd(readShots().spentUsd)} used today)` : 'off'} [v5.14.0]`);
   } else if (effectiveMode === 'private') {
     console.log(`  Submission  : 🔒 PRIVATE (${privateRpcUrl}) — out of public mempool, anti-front-run | tx deadline +${effectiveDeadlineS}s (non-included expires harmlessly)`);
   } else {

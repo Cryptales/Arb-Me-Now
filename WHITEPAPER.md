@@ -1,4 +1,4 @@
-# Arb-Me-Now — Process Manual & White Paper (v5.13.2)
+# Arb-Me-Now — Process Manual & White Paper (v5.14.0)
 
 *PulseChain on-chain arbitrage scanner · analysis tool, not an execution bot · November 2026*
 
@@ -381,6 +381,25 @@ By default the page is read-only: it uses only `eth_call` and HTTPS GET requests
 
 ## 10. Version history
 
+- **v5.14.0:** "Public Shot" (2026-12-31). **A second lane for the blocks bundles cannot reach.** About half of our fires (18 of 37) were followed by a block the validator built itself. When a fire happens, the keeper now asks BlockFerret's `builder-context` who builds the next block:
+
+| Answer | Meaning | What the keeper sends |
+|---|---|---|
+| 200 | Relay-built block | Bundles only |
+| 503, "no current builder context" | Validator-built block | Bundles plus one public shot |
+| Anything else | Unknown | Bundles only |
+
+  The public shot is the same trade with the **same nonce**, so at most one version can ever mine. It carries a small flat fee, keeps the on-chain guard (90% of the simulated profit or it reverts), and is valid for the next block only.
+
+| Safety limit | Pilot setting |
+|---|---:|
+| Most one shot can burn | $0.10 |
+| Fee cap per UTC day, wins included | $1.00 |
+| Latest send time in the 10 s slot | 8 s |
+| Shots in flight at once | 1 |
+
+  The day's spending is saved to disk before each broadcast, so a restart cannot reset the cap; an unreadable file stops the lane for safety. Missed shots count toward `max_daily_loss_usd` but do not trip the bundle circuit breaker. In a 79-block test the block-type check was right 77 times; both errors were relay-built blocks reported as validator-built. **Trade-off:** a public shot is visible to every bot before it mines, so a rival can copy it or outbid it. **Verified:** the full live path was run offline with throwaway keys and faked relays, covering a win, misses, refused and replaced transactions, an outage, the daily cap, and six misses in a row. **Not yet proven:** no public shot has been sent on the real chain. The keeper default is off (`public_shot_enabled`); the live pilot has it on.
+
 - **v5.13.2:** "Who Took It" (2026-12-31). **Six live fires reviewed: 6 bundles accepted, 0 mined, $0 lost.** Replaying each exact trade against past chain state reproduced the logged profit, and every edge was gone one block later. The same test over all 37 bundle fires since 2026-12-18:
 
 | Next block built by | Fires | First to touch our pools |
@@ -390,7 +409,7 @@ By default the page is read-only: it uses only `eth_call` and HTTPS GET requests
 
   In all three relay-built blocks from the latest six fires, the wallet that built the block also ran an arbitrage transaction with a zero tip that reached our pools first. A higher bid may not beat a builder that trades for itself. Bundles cannot reach validator-built blocks at all. **Keeper change:** relay calls now time out after 3 s instead of 8 s, because the Vouch hub hung on three of the six fires and delayed the next block's scan. The log now shows the true send time and each relay's reply time; the older `slot+N s` figure was stamped after the slowest relay answered, so it overstated how late bundles were sent. Bids and limits are unchanged.
 
-- **Research note (2026-12-31, not built):** BlockFerret's `builder-context` endpoint shows, before we send, who will build the next block. Over 54 consecutive blocks it answered 200 for 11 blocks, all relay-built, and 503 for 43 blocks, of which 42 were validator-built. That could allow a small public-mempool transaction on validator-built blocks only. Backtest on the 18 such fires since 2026-12-18, assuming a win whenever our fee beats the first trade to touch our pools and that every miss burns the whole fee:
+- **Research note (2026-12-31, built the same day as v5.14.0):** BlockFerret's `builder-context` endpoint shows, before we send, who will build the next block. Over 54 consecutive blocks it answered 200 for 11 blocks, all relay-built, and 503 for 43 blocks, of which 42 were validator-built. That could allow a small public-mempool transaction on validator-built blocks only. Backtest on the 18 such fires since 2026-12-18, assuming a win whenever our fee beats the first trade to touch our pools and that every miss burns the whole fee:
 
 | Flat fee per try | Wins of 18 | Net | Net without the best fire |
 |---:|---:|---:|---:|

@@ -4,7 +4,7 @@
 
 No install · No server · No API keys · Just open the live page.
 
-**Versioning (two independent tracks):** Browser scanner / site **v5.1.2** · Keeper engine (`server/keeper.js`) **v5.13.2** — the scanner and the server-side keeper are versioned separately. See the **Changelog** below for keeper releases (latest: v5.13.1 Lane Proven — first test bundle mined, Vouch null-ack fix).
+**Versioning (two independent tracks):** Browser scanner / site **v5.1.2** · Keeper engine (`server/keeper.js`) **v5.14.0** — the scanner and the server-side keeper are versioned separately. See the **Changelog** below for keeper releases (latest: v5.13.1 Lane Proven — first test bundle mined, Vouch null-ack fix).
 
 🔗 **[Launch the scanner →](https://cryptales.github.io/Arb-Me-Now/)**
 
@@ -117,6 +117,11 @@ The full explanation with a worked example is in the white paper, §5.1.
 ---
 
 ## Changelog
+
+### v5.14.0 (2026-12-31)
+- **"Public Shot": a second lane for validator-built blocks, which bundles cannot reach.** When the next block is predicted to be validator-built, the keeper also sends one same-nonce copy of the trade to the public mempool with a small flat fee.
+- **Limits:** at most $0.10 per shot and $1 of fees per UTC day, saved to disk so a restart cannot reset it. New keys: `public_shot_enabled` (default off), `public_shot_fee_usd`, `public_shot_daily_cap_usd`, `public_shot_max_slot_age_s`.
+- **Honest status:** tested offline and armed live; no public shot has been sent on-chain yet. Unlike bundles, a miss costs real gas.
 
 ### v5.13.2 (2026-12-31)
 - **Six live fires reviewed:** 6 accepted, 0 mined, $0 lost. In all three relay-built blocks the block builder's own bot reached our pools first; the other three blocks were built by validators, where bundles cannot land.
