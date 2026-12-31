@@ -4,7 +4,7 @@
 
 No install · No server · No API keys · Just open the live page.
 
-**Versioning (two independent tracks):** Browser scanner / site **v5.1.2** · Keeper engine (`server/keeper.js`) **v5.13.0** — the scanner and the server-side keeper are versioned separately. See the **Changelog** below for keeper releases (latest: v5.13.0 First Block — faster scans and an edge-proportional bundle bid).
+**Versioning (two independent tracks):** Browser scanner / site **v5.1.2** · Keeper engine (`server/keeper.js`) **v5.13.1** — the scanner and the server-side keeper are versioned separately. See the **Changelog** below for keeper releases (latest: v5.13.1 Lane Proven — first test bundle mined, Vouch null-ack fix).
 
 🔗 **[Launch the scanner →](https://cryptales.github.io/Arb-Me-Now/)**
 
@@ -117,6 +117,12 @@ The full explanation with a worked example is in the white paper, §5.1.
 ---
 
 ## Changelog
+
+### v5.13.1 (2026-12-31)
+- **"Lane Proven": first bundle mined.** A 0 PLS test sent only through the Vouch endpoints landed in the first block targeted (28447276, about $0.02 gas). It proves the bundle lane; it is not an arbitrage win.
+- **Fixed:** direct Vouch acknowledges with `result: null`, which v5.13.0 miscounted as declined.
+- **Pilot settings:** bundle bid 80% of edge, `max_position_usd` $1,200. The $5 daily-loss cap still limits any bid to about $4.
+- **Honest status:** no arbitrage bundle has landed yet. See White Paper §10 (v5.13.1).
 
 ### v5.13.0 (2026-12-31)
 - **"First Block": built from the 31 fires since v5.12.0 (31 accepted, 0 mined, $0 lost).** Edges live one block, we finished simulating a median 10 s into a 10 s slot, and we tipped pennies against rivals tipping most of the edge.

@@ -195,7 +195,7 @@ function num(v, name, { min = -Infinity, max = Infinity, allowNull = false } = {
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 const nowIso = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
-const KEEPER_VERSION = 'v5.13.0';
+const KEEPER_VERSION = 'v5.13.1';
 
 // ════════════════════════════════════════════════════════════════════════════
 // MAIN
@@ -552,7 +552,7 @@ async function main() {
 
   // Submit the signed raw tx as an atomic bundle for the next `nBlocks` target blocks.
   // Returns { txHash, accepted }. Throws only if NO target block accepted the bundle.
-  // v5.13.0: target blocks go out in parallel, and only a 2xx with a JSON-RPC result is "accepted"
+  // v5.13.0: target blocks go out in parallel, and only a 2xx carrying a JSON-RPC `result` field is "accepted"
   // (a non-JSON 401/5xx body used to be miscounted). Accepted = queued/forwarded, NOT validated.
   async function submitBundle(rawTx, targetBlock, nBlocks, url = bundleRpcUrl) {
     const txHash = '0x' + Buffer.from(signer.keccak(Buffer.from(rawTx.replace(/^0x/, ''), 'hex'))).toString('hex');
@@ -562,10 +562,10 @@ async function main() {
       try {
         const j = await signedBundleRpc(url, 'eth_sendBundle', [{ txs: [rawTx], blockNumber: '0x' + blk.toString(16) }]);
         if (j && j.error) lastErr = j.error.message || JSON.stringify(j.error);
-        else if (!j || j.result == null) lastErr = 'no JSON-RPC result';
+        else if (!j || !('result' in j)) lastErr = 'no JSON-RPC result';   // direct Vouch acks with result:null
         else {
           accepted++;
-          if (Array.isArray(j.result.acceptedBy)) builders = Math.max(builders || 0, j.result.acceptedBy.length);
+          if (j.result && Array.isArray(j.result.acceptedBy)) builders = Math.max(builders || 0, j.result.acceptedBy.length);
         }
       } catch (e) { lastErr = e.message; }
     }));
