@@ -577,7 +577,8 @@ if (typeof module !== 'undefined') module.exports = { CHAIN, TOKENS, PAIRS, V2_V
 
 // ─── Triangular scan: S → Y → Z → S across 3 pools ──────────────────────────
 // Returns rows sorted by profitability. Each row has legA (S→Y), legB (Y→Z), legC (Z→S).
-function scanTriangular(pools, startSym, userAmountRaw) {
+// minAmountIn (raw, optional): skip routes that cannot carry at least this size (illiquid dust).
+function scanTriangular(pools, startSym, userAmountRaw, minAmountIn = 0n) {
   const S = TOKENS[startSym].addr;
   // Build adjacency: for each token pair, list of pools
   const adj = {}; // adj[tokenA][tokenB] = [pool, ...]
@@ -600,15 +601,22 @@ function scanTriangular(pools, startSym, userAmountRaw) {
         const legA = makeLeg(pa, S);
         const legB = makeLeg(pb, Y);
         const legC = makeLeg(pc, Z);
+        // Fast lossless prefilter: a cycle whose best-case (zero-size) rate after fees is <= 1 can
+        // never profit at ANY size, and unprofitable tri rows are dropped below anyway. Skips the
+        // expensive exact-integer size search.
+        const spot = midRaw(legA) * midRaw(legB) * midRaw(legC);
+        const keepFee = (1 - Number(pa.feePpm) / 1e6) * (1 - Number(pb.feePpm) / 1e6) * (1 - Number(pc.feePpm) / 1e6);
+        if (spot * keepFee <= 1 - 1e-6) continue;
         // find optimal: binary search for feasible max, ternary on profit
         const xmax = (() => {
           let lo = 0n, hi = legA.maxIn;
-          if (hi === 0n) return 0n;
+          if (hi === 0n || hi < minAmountIn) return 0n;
           const ok = x => {
             const oA = legA.quote(x); if (oA === null || oA === 0n || oA > legB.maxIn) return false;
             const oB = legB.quote(oA); if (oB === null || oB === 0n || oB > legC.maxIn) return false;
             return true;
           };
+          if (minAmountIn > 0n && !ok(minAmountIn)) return 0n;   // feasibility is monotone in size
           if (!ok(hi)) { for (let i = 0; i < 200 && hi - lo > 1n; i++) { const m = (lo + hi) / 2n; if (ok(m)) lo = m; else hi = m; } }
           return lo;
         })();

@@ -36,7 +36,7 @@
   "csv_path": "scan_log.csv",
   "_csv_path_help": "CSV file to write. Relative paths are resolved inside the server/ folder; absolute paths are used as-is. The file is gitignored by default.",
 
-  "rpc_urls": ["https://rpc.pulsechain.com"],
+  "rpc_urls": ["https://pulsechain-rpc.publicnode.com", "https://rpc.pulsechain.com"],
   "_rpc_help": "PulseChain RPC endpoint(s). The scanner uses the first; the keeper tries all of them in order with timeout + retry/backoff. Add one or two backups for resilience.",
 
   "_keeper_section": "─── v5.4 keeper (guarded live pilot + inclusion speed + MEV protection) — read server/README.md before --live ───",
@@ -50,7 +50,7 @@
   "executor_address": "0xd5da79af4c4c24f9d3afec0a1cbd761a24b130bd",
   "_executor_help": "The deployed ArbExecutor contract the keeper calls execute() on. This is a public contract address, not your wallet.",
 
-  "poll_interval_ms": 3000,
+  "poll_interval_ms": 500,
   "_poll_help": "How often (ms) the keeper polls the chain tip. It only scans when the block advances, so it reacts within one block. 3000 is well under PulseChain's block time; 1000-5000 is reasonable.",
 
   "min_profit_usd": 0.50,
@@ -82,8 +82,10 @@
   "_private_tx_deadline_help": "v5.4.0: execute() deadline window (seconds from now) used for private/bundle sends, replacing tx_deadline_s in those modes. Deliberately tight so a private tx that is NOT included promptly expires on-chain (reverts, gas only) instead of landing stale after the edge is gone. Range 5–1800; default 30. Public mode keeps using tx_deadline_s.",
   "bundle_tip_bps": 1000,
   "_bundle_tip_bps_help": "v5.5.0: INFORMATIONAL mirror of the deployed ArbExecutor's on-chain tipBps (basis points of realized profit paid to the builder as the inclusion tip). 1000 = 10%. The ACTUAL tip is computed and paid ON-CHAIN by the contract's tipBps (set at deploy via TIP_BPS or later with setTipBps), AFTER the minProfit guard — so a reverting trade never tips. Keep this value matching the deployed tipBps so banner/notices read true. Range 0–5000 (cap 50%).",
-  "bundle_blocks": 3,
-  "_bundle_blocks_help": "v5.5.0: how many consecutive target blocks each fire's bundle is submitted for (eth_sendBundle per block). The builder context is fetched live per fire; later blocks get the same signed raw tx re-targeted. More blocks = more inclusion chances per fire within the private_tx_deadline_s window. Range 1–10; default 3.",
+  "bundle_bid_frac_of_edge": 0.45,
+  "_bundle_bid_frac_of_edge_help": "v5.13.0: bundle lane only. Share of the simulated edge bid as gas. Clamped by max_gas_frac_of_edge, the remaining max_daily_loss_usd and the keeper balance. 0 = old flat gas_priority_mult bid.",
+  "bundle_blocks": 2,
+  "_bundle_blocks_help": "v5.5.0: how many consecutive target blocks each fire's bundle is submitted for (eth_sendBundle per block). The builder context is fetched live per fire; later blocks get the same signed raw tx re-targeted. More blocks = more inclusion chances per fire within the private_tx_deadline_s window. Range 1–10; default 2 since v5.13.0 (edges live about one block).",
 
   "onchain_guard_frac": 0.9,
   "_onchain_guard_help": "On-chain minProfit is set to this fraction of the simulated edge. 0.9 = the tx reverts (losing only gas) unless >=90% of the expected profit still exists at inclusion. This is the core safety guard against the one-block edge closing.",

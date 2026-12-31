@@ -4,7 +4,7 @@
 
 No install · No server · No API keys · Just open the live page.
 
-**Versioning (two independent tracks):** Browser scanner / site **v5.1.2** · Keeper engine (`server/keeper.js`) **v5.12.0** — the scanner and the server-side keeper are versioned separately. See the **Changelog** below for keeper releases (latest: v5.12.0 Vouch relay activated — fan-out to BlockFerret + Vouch direct + Vouch Orderflow Hub).
+**Versioning (two independent tracks):** Browser scanner / site **v5.1.2** · Keeper engine (`server/keeper.js`) **v5.13.0** — the scanner and the server-side keeper are versioned separately. See the **Changelog** below for keeper releases (latest: v5.13.0 First Block — faster scans and an edge-proportional bundle bid).
 
 🔗 **[Launch the scanner →](https://cryptales.github.io/Arb-Me-Now/)**
 
@@ -117,6 +117,13 @@ The full explanation with a worked example is in the white paper, §5.1.
 ---
 
 ## Changelog
+
+### v5.13.0 (2026-12-31)
+- **"First Block": built from the 31 fires since v5.12.0 (31 accepted, 0 mined, $0 lost).** Edges live one block, we finished simulating a median 10 s into a 10 s slot, and we tipped pennies against rivals tipping most of the edge.
+- **Faster:** triangular scan about 4 s to 0.1-0.2 s, parallel simulation/preflight/submission, no telemetry in the live fire path, no 90 s receipt wait blocking the scan loop. Live scans now finish a median 1 s into the slot (was 8 s).
+- **Bids to win:** new `bundle_bid_frac_of_edge` (default 0.45), bundle lane only, clamped by `max_gas_frac_of_edge`, the remaining daily-loss allowance and the keeper balance. Private fallback bid unchanged.
+- **Tracking:** all relay tx hashes are watched, HTTP errors no longer count as accepted, and expired bundles log whether the target block was relay-built. `bundle_blocks` default is now 2.
+- **Honest status:** tested offline with faked relays and running live; **no bundle has landed yet**. See White Paper §10 (v5.13.0).
 
 ### v5.12.0 (2026-12-18)
 - **Vouch relay ACTIVATED — fan-out now fires to three live relays by default.** The v5.10.0 fan-out framework is now wired to both Vouch endpoints — **Vouch Builder** (`builder.vouch.run`) and the **Vouch Orderflow Hub** (`builder.vouch.run/orderflow/`) — alongside BlockFerret. Both are allowlisted for our throwaway bundle-signing identity (`0xf721…C8b9`), confirmed by a signed read-only probe (direct endpoint accepted our `X-Flashbots-Signature` and reached tx validation; the hub returned a real `bundleHash` + `jobId` with two downstream builders in `acceptedBy`). Each detected arb is fanned out same-nonce to `blockferret` + `vouch` + `vouch-hub`; **any** acceptance wins, and only if **all three** fail does it fall through to the v5.11.0 private fallback.

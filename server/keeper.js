@@ -1,7 +1,17 @@
 #!/usr/bin/env node
 /**
- * Arb-Me-Now v5.5.0 — Keeper (simulate-first, guarded live pilot + MEV protection)
+ * Arb-Me-Now v5.13.0 — Keeper (simulate-first, guarded live pilot + MEV protection)
  * ════════════════════════════════════════════════════════════════════════════
+ * v5.13.0 "First Block" — 31 bundles accepted, 0 landed (2026-12-18..30): edges live ONE block, we
+ *   finished simulating at a median 10.0 s into a 10 s slot, and we tipped pennies against rivals
+ *   paying most of the edge. So:
+ *   • SPEED: triangular prefilter (engine.js), telemetry sims skipped in LIVE when a candidate exists,
+ *     parallel sims/preflight/target-block submits, no 90 s receipt wait blocking the scan loop.
+ *   • BID: the bundle lane bids bundle_bid_frac_of_edge (default 0.45) of the simulated edge as
+ *     priority fee, clamped by max_gas_frac_of_edge, today's remaining max_daily_loss_usd and the
+ *     keeper balance. The private fallback keeps its old small bid.
+ *   • TRACKING: every relay's tx hash is watched; HTTP errors no longer count as "accepted".
+ *
  * v5.12.0 "Vouch Relay ACTIVATED" — the multi-relay fan-out (v5.10.0) now fires to
  *   THREE live relays by default instead of BlockFerret alone:
  *   • VOUCH DIRECT (builder.vouch.run) + VOUCH ORDERFLOW HUB (…/orderflow/), both
@@ -185,7 +195,7 @@ function num(v, name, { min = -Infinity, max = Infinity, allowNull = false } = {
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 const nowIso = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
-const KEEPER_VERSION = 'v5.12.0';
+const KEEPER_VERSION = 'v5.13.0';
 
 // ════════════════════════════════════════════════════════════════════════════
 // MAIN
@@ -304,9 +314,12 @@ async function main() {
   //                     so the banner and logs are accurate. Default 1000 (10%).
   //   bundle_blocks   — how many consecutive target blocks to submit the bundle for each fire (the
   //                     builder context is re-fetched per fire; later blocks get fresh bundles on
-  //                     later cycles too). Default 3.
+  //                     later cycles too). Default 2: measured edges live a single block.
+  //   bundle_bid_frac_of_edge — v5.13.0: total gas bid as a fraction of the simulated gross edge, bundle
+  //                     lane only. Clamped by max_gas_frac_of_edge. 0 = old flat gas_priority_mult bid.
   const bundleTipBps    = num(CFG.bundle_tip_bps ?? 1000, 'bundle_tip_bps', { min: 0, max: 5000 });
-  const bundleBlocks    = num(CFG.bundle_blocks ?? 3, 'bundle_blocks', { min: 1, max: 10 });
+  const bundleBlocks    = num(CFG.bundle_blocks ?? 2, 'bundle_blocks', { min: 1, max: 10 });
+  const bundleBidFrac   = num(CFG.bundle_bid_frac_of_edge ?? 0.45, 'bundle_bid_frac_of_edge', { min: 0, max: 0.95 });
   // v5.6.0 resilient fire path: on a TRANSIENT bundle-relay failure (HTTP 5xx/429/network/
   //   timeout) retry the bundle pre-flight+submit this many extra times (total attempts =
   //   bundle_max_retries + 1), with a short linear backoff. If the bundle path STILL fails,
@@ -539,30 +552,25 @@ async function main() {
 
   // Submit the signed raw tx as an atomic bundle for the next `nBlocks` target blocks.
   // Returns { txHash, accepted }. Throws only if NO target block accepted the bundle.
+  // v5.13.0: target blocks go out in parallel, and only a 2xx with a JSON-RPC result is "accepted"
+  // (a non-JSON 401/5xx body used to be miscounted). Accepted = queued/forwarded, NOT validated.
   async function submitBundle(rawTx, targetBlock, nBlocks, url = bundleRpcUrl) {
     const txHash = '0x' + Buffer.from(signer.keccak(Buffer.from(rawTx.replace(/^0x/, ''), 'hex'))).toString('hex');
-    let accepted = 0, lastErr = null;
-    for (let i = 0; i < nBlocks; i++) {
+    let accepted = 0, lastErr = null, builders = null;
+    await Promise.all(Array.from({ length: nBlocks }, async (_, i) => {
       const blk = targetBlock + BigInt(i);
-      const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_sendBundle',
-        params: [{ txs: [rawTx], blockNumber: '0x' + blk.toString(16) }] });
-      const { header } = signBundleIdentity(body);
       try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Flashbots-Signature': header },
-          body, signal: ctrl.signal,
-        });
-        clearTimeout(timer);
-        const j = await res.json().catch(() => ({}));
+        const j = await signedBundleRpc(url, 'eth_sendBundle', [{ txs: [rawTx], blockNumber: '0x' + blk.toString(16) }]);
         if (j && j.error) lastErr = j.error.message || JSON.stringify(j.error);
-        else accepted++;
+        else if (!j || j.result == null) lastErr = 'no JSON-RPC result';
+        else {
+          accepted++;
+          if (Array.isArray(j.result.acceptedBy)) builders = Math.max(builders || 0, j.result.acceptedBy.length);
+        }
       } catch (e) { lastErr = e.message; }
-    }
+    }));
     if (accepted === 0) throw new Error('eth_sendBundle: no target block accepted' + (lastErr ? ' (' + lastErr + ')' : ''));
-    return { txHash, accepted };
+    return { txHash, accepted, builders };
   }
 
   // v5.6.0: is an error a TRANSIENT relay/network failure worth retrying? (HTTP 5xx, 429,
@@ -718,14 +726,18 @@ async function main() {
     const basePools = scanCandidates._pools;
     if (!basePools.length) throw new Error('No pools discovered');
 
-    const { block, pools: livePools } = await E.fetchPoolStates(basePools, amountInRaw, startAddr);
-    const gasPrice = await E.rpc('eth_gasPrice', []).then(v => BigInt(v)).catch(() => null);
+    const [{ block, pools: livePools }, gasPrice] = await Promise.all([
+      E.fetchPoolStates(basePools, amountInRaw, startAddr),
+      E.rpc('eth_gasPrice', []).then(v => BigInt(v)).catch(() => null),
+    ]);
     const wpls = E.wplsUsd(livePools);
     const usdS = E.tokenUsd(startToken, livePools, wpls);
     const gasUsdFn = units => (gasPrice != null && wpls) ? Number(gasPrice * BigInt(units)) / 1e18 * wpls.price : null;
 
     const rows2 = E.scanCycles(livePools, startToken, amountInRaw);
-    const rows3 = doTriangular ? E.scanTriangular(livePools, startToken, amountInRaw) : [];
+    // Triangular routes sized under $25 are discarded below, so let the engine skip them up front.
+    const minTri = usdS > 0 ? BigInt(Math.floor(24 / usdS * 1e6)) * 10n ** BigInt(dec) / 1000000n : 0n;
+    const rows3 = doTriangular ? E.scanTriangular(livePools, startToken, amountInRaw, minTri) : [];
     const allRows = [...rows2, ...rows3];
 
     const SUS_GAP = 0.5, DUST_USD = 25;
@@ -833,11 +845,19 @@ async function main() {
   let busy = false;
 
   // ─── One detect→scan→select→simulate→(send) cycle ──────────────────────────
+  // v5.13.0: trade path first, bookkeeping (receipts of earlier fires) after.
   async function runCycle(block) {
     rollDay();
-    await resolvePending();   // v5.3.0: resolve any earlier live tx whose receipt timed out
+    try { await tradeCycle(block); }
+    finally { await resolvePending(); }
+  }
+  async function tradeCycle(block) {
     let scan;
-    try { scan = await scanCandidates(); }
+    try {
+      scan = await scanCandidates();
+      // A lagging RPC backend can serve the previous block's state: rescan once rather than chase it.
+      if (scan.block && scan.block < block) scan = await scanCandidates();
+    }
     catch (e) {
       console.error(`[${nowIso()}] blk ${block}: scan error: ${e.message}`);
       curScan = null;
@@ -853,7 +873,8 @@ async function main() {
     // engine-vs-chain even if the engine's conservative adaptive-depth under-sizes it below
     // the floor. NEVER sends — simulate() with no signer is a pure eth_call from the owner.
     curShadow = null;
-    if (shadowEnabled && scan.bestR && scan.best && scan.best.optNetUsd != null
+    // v5.13.0: in LIVE a real candidate goes straight to simulate+send; the dry keeper records this telemetry.
+    if (shadowEnabled && !(LIVE && scan.candidates.length) && scan.bestR && scan.best && scan.best.optNetUsd != null
         && scan.best.optNetUsd >= (minProfitUsd - shadowBandUsd)) {
       try {
         const built = buildCalldata({ r: scan.bestR });   // buildCalldata only reads c.r
@@ -921,11 +942,20 @@ async function main() {
 
     let acted = false;
     const topN = scan.candidates.slice(0, maxSimPerCycle);
-    for (const c of topN) {
-      const r = c.r;
+    const pre = LIVE ? preflight() : null;       // nonce/gas/head/balance, fetched alongside the sims
+    if (pre) pre.catch(() => {});                // awaited (and re-thrown) inside sendLive
+    const sims = topN.map(c => {
       const built = buildCalldata(c);
+      const p = simulate(c, built); p.catch(() => {});
+      const gas = LIVE ? rpcRaw('eth_estimateGas', [{ from: signer.address, to: executor, data: built.calldata }]) : null;
+      if (gas) gas.catch(() => {});
+      return { built, p, gas };
+    });
+    for (const [ci, c] of topN.entries()) {
+      const r = c.r;
+      const built = sims[ci].built;
       let sim;
-      try { sim = await simulate(c, built); }
+      try { sim = await sims[ci].p; }
       catch (e) {
         console.error(`[${nowIso()}] blk ${b}: ${routeStr(r)} sim RPC error: ${e.message}`);
         logRow(['sim_error', '', 'skip', '', '', e.message]);
@@ -985,12 +1015,12 @@ async function main() {
       if (busy) { console.log('           → busy with another send; skipping'); break; }
       busy = true;
       try {
-        await sendLive({ b, r, built, simNetUsd, simProfUsd, c, wplsPrice: scan.wpls ? scan.wpls.price : null });
+        await sendLive({ b, r, built, simNetUsd, simProfUsd, c, wplsPrice: scan.wpls ? scan.wpls.price : null, pre, gasReq: sims[ci].gas });
         acted = true;
       } catch (e) {
         console.error(`           → send failed: ${e.message}`);
         logRow(['ok', simNetUsd.toFixed(4), 'live', '', '', 'send_error:' + e.message]);
-        await notify(`⚠️ <b>Keeper send failed</b>\n${routeStr(r)}\n${e.message}`);
+        notify(`⚠️ <b>Keeper send failed</b>\n${routeStr(r)}\n${e.message}`);
       } finally {
         busy = false;
       }
@@ -1017,11 +1047,31 @@ async function main() {
   // v5.3.0: the CSV row is DEFERRED until the receipt resolves, so realized_usd (col19)
   // and error (col20) are NEVER left blank. On a receipt-wait timeout we log a
   // pending/receipt_timeout row and queue the tx for re-checking on later cycles.
-  async function sendLive({ b, r, built, simNetUsd, simProfUsd, c, wplsPrice }) {
+  // v5.13.0: everything sendLive needs from the chain, in one parallel round trip. Also opens the
+  // TLS connections to the relays so the bundle POST itself does not pay for the handshake.
+  async function preflight() {
+    if (effectiveMode === 'bundle') {
+      for (const x of RELAYS) if (x.enabled) fetch(x.url, { signal: AbortSignal.timeout(3000) }).then(r => r.arrayBuffer()).catch(() => {});
+    }
+    const [n, gp, blk, bal] = await Promise.all([
+      rpcOk('eth_getTransactionCount', [signer.address, 'pending']),
+      rpcOk('eth_gasPrice', []),
+      rpcOk('eth_getBlockByNumber', ['latest', false]),
+      rpcOk('eth_getBalance', [signer.address, 'latest']),
+    ]);
+    return { nonce: BigInt(n), baseGasPrice: BigInt(gp), head: parseInt(blk.number, 16), headTs: parseInt(blk.timestamp, 16), balance: BigInt(bal) };
+  }
+
+  async function sendLive({ b, r, built, simNetUsd, simProfUsd, c, wplsPrice, pre, gasReq }) {
     const sk = signer;
-    // nonce (pending) + base gas price.
-    const nonce = BigInt(await rpcOk('eth_getTransactionCount', [sk.address, 'pending']));
-    const baseGasPrice = BigInt(await rpcOk('eth_gasPrice', []));
+    const { nonce, baseGasPrice, head, headTs, balance } = await pre;
+    // An earlier fire has mined (nonce moved on) but is not booked yet: settle it first so the
+    // daily-loss cap and circuit breaker see it before another bid goes out.
+    if (pendingTxs.some(p => p.nonce != null && p.nonce < nonce)) {
+      await resolvePending();
+      const g = checkGuards(baseGasPrice);
+      if (g) { console.log(`           → guard blocked send: ${g}`); logRow(['ok', simNetUsd.toFixed(4), 'skip', '', '', 'guard:' + g]); return; }
+    }
 
     // ── Inclusion-speed priority bid: gas_priority_mult × base, capped at the ceiling. ──
     let gasPrice = (baseGasPrice * BigInt(Math.round(gasPriorityMult * 1000))) / 1000n;
@@ -1031,10 +1081,20 @@ async function main() {
     }
 
     // Gas limit = estimate + buffer. (eth_estimateGas also re-validates the tx would not revert now.)
-    const ge = await rpcRaw('eth_estimateGas', [{ from: sk.address, to: executor, data: built.calldata }]);
+    const ge = await gasReq;
     if (ge.error) throw new Error('estimateGas reverted: ' + (ge.error.message || JSON.stringify(ge.error)));
     const gasEst = BigInt(ge.result);
     const gasLimit = (gasEst * BigInt(100 + Math.round(gasLimitBufPct))) / 100n;
+
+    // v5.13.0 bundle-lane bid. tipFrac = share of profit already paid on-chain (BlockFerret executeAndPay).
+    const bundleBid = tipFrac => bundleGasPrice({
+      floor: gasPrice, frac: Math.max(0, Math.min(bundleBidFrac, maxGasFracOfEdge) - tipFrac),
+      edgeUsd: simProfUsd, plsUsd: wplsPrice, gasEst, gasLimit, balance,
+      lossLeftUsd: maxDailyLossUsd - daily.lossUsd,
+      ceiling: maxGasPriceGwei != null ? BigInt(Math.round(maxGasPriceGwei * 1e9)) : null,
+    });
+    const slotAge = () => (Date.now() / 1000 - headTs).toFixed(1);
+    let hashes = [], bidNote = `${gasPriorityMult}×`;
 
     // ── Gas-vs-edge safety guard: never let the priority bid eat the simulated edge. ──
     // Compare the (priority-boosted) estimated gas cost against the simulated GROSS edge.
@@ -1051,6 +1111,7 @@ async function main() {
     // ── Submission: public mempool / private RPC use execute(); bundle uses executeAndPay() ──
     let txHash, modeLabel, bundleAccepted = null;
     let sentMode = effectiveMode;   // v5.6.0: the mode actually used (may flip to 'private' on bundle fallback)
+    let targets = [], pendingDeadline = built.deadline;
     let fallbackNote = null;        // v5.6.0: set when the bundle relay failed and we fell back to private
     if (effectiveMode === 'bundle') {
       // v5.5.0: build the executeAndPay() variant that pays BlockFerret's SearcherPaymentRouter a
@@ -1075,18 +1136,16 @@ async function main() {
           // PLAIN execute() calldata the private fallback uses — profit stays in the contract and the
           // keeper's existing priority-fee gas bid IS the payment Vouch sees. NO builder-context, NO
           // getSearcherTerms, NO executeAndPay. Same nonce as every other relay → mutual exclusion.
-          const bn = await rpcRaw('eth_blockNumber', []);
-          if (bn.error) throw new Error('eth_blockNumber: ' + (bn.error.message || JSON.stringify(bn.error)));
-          const targetBlock = BigInt(bn.result) + 1n;       // next block; submitBundle covers N blocks
-          const sendCalldata = E.encodeExecute(packed, built.amountIn, built.minProfit, built.deadline);
-          const rawTx = sk.signLegacyTx({ nonce, gasPrice, gasLimit, to: executor, value: 0n, data: sendCalldata, chainId: CHAIN_ID });
+          const targetBlock = BigInt(Math.max(head, b)) + 1n;   // next block; submitBundle covers N blocks
+          const sendCalldata = E.encodeExecute(packed, built.amountIn, built.minProfit, bundleDeadline);
+          const rawTx = sk.signLegacyTx({ nonce, gasPrice: bundleBid(0), gasLimit, to: executor, value: 0n, data: sendCalldata, chainId: CHAIN_ID });
           // submitBundle signs the X-Flashbots-Signature identity header per block and treats an HTTP-200
           // response with no JSON-RPC error as accepted. For the hub that means the bundle entered its
           // dispatch (it returns a bundleHash/jobId synchronously); a hub dedup (-32002) or a rejection
           // surfaces as accepted===0 → throws → this relay fails for the attempt (other relays / the
           // private fallback cover it). isHub carries no replacementUuid and never eth_cancelBundle.
           const res = await submitBundle(rawTx, targetBlock, bundleBlocks, relay.url);
-          return { relay, txHash: res.txHash, accepted: res.accepted, router: '(coinbase priority-fee)', targetBlock };
+          return { relay, txHash: res.txHash, accepted: res.accepted, builders: res.builders, blocks: bundleBlocks, router: '(coinbase priority-fee)', targetBlock };
         }
         if (relay.kind !== 'blockferret') {
           throw new Error(`relay ${relay.name}: kind="${relay.kind}" is not a wired relay kind (expected blockferret | vouch)`);
@@ -1094,18 +1153,23 @@ async function main() {
         // blockferret always needs per-block builder context (relay.needsContext=true). The vouch kind
         // (relay.needsContext=false) returns above before reaching here, so builder-context is fetched
         // only for blockferret.
-        const ctx = await getBuilderContext();              // { targetBlock, parentHash, validatorRecipient }
-        const router = await getSearcherTerms(relay.url);   // live SearcherPaymentRouter address
+        const [ctx, router] = await Promise.all([
+          getBuilderContext(),              // { targetBlock, parentHash, validatorRecipient }
+          getSearcherTerms(relay.url),      // live SearcherPaymentRouter address
+        ]);
         // paymentId: nonzero, unique per fire (keccak of signer:targetBlock:nonce).
         const pidSeed = `arb-me-now:${sk.address}:${ctx.targetBlock}:${nonce}`;
         const paymentId = '0x' + Buffer.from(signer.keccak(Buffer.from(pidSeed, 'utf8'))).toString('hex');
         const sendCalldata = encodeExecuteAndPay(
-          packed, built.amountIn, built.minProfit, built.deadline,
+          packed, built.amountIn, built.minProfit, bundleDeadline,
           router, paymentId, ctx.targetBlock, ctx.parentHash, ctx.validatorRecipient);
-        const rawTx = sk.signLegacyTx({ nonce, gasPrice, gasLimit, to: executor, value: 0n, data: sendCalldata, chainId: CHAIN_ID });
-        const res = await submitBundle(rawTx, ctx.targetBlock, bundleBlocks, relay.url);
-        return { relay, txHash: res.txHash, accepted: res.accepted, router, targetBlock: ctx.targetBlock };
+        const rawTx = sk.signLegacyTx({ nonce, gasPrice: bundleBid(bundleTipBps / 10000), gasLimit, to: executor, value: 0n, data: sendCalldata, chainId: CHAIN_ID });
+        // executeAndPay binds one exact target block + parent, so only ONE block can ever be valid.
+        const res = await submitBundle(rawTx, ctx.targetBlock, 1, relay.url);
+        return { relay, txHash: res.txHash, accepted: res.accepted, blocks: 1, router, targetBlock: ctx.targetBlock };
       };
+      // Short deadline: the higher-bid tx is void as soon as its target blocks have passed.
+      const bundleDeadline = BigInt(Math.floor(Date.now() / 1000) + bundleBlocks * 10 + 10);
       const activeRelays = RELAYS.filter(x => x.enabled);
       let bundleErr = null;
       for (let attempt = 1; attempt <= bundleMaxRetries + 1; attempt++) {
@@ -1118,9 +1182,16 @@ async function main() {
           txHash = win.txHash;
           bundleAccepted = win.accepted;
           const winNames = wins.map(w => w.relay.name).join('+');
-          modeLabel = wins.length > 1 ? `bundle (${winNames})` : `bundle (${win.relay.name} ${win.relay.url})`;
-          const multiNote = wins.length > 1 ? ` [${wins.length} relays accepted: ${winNames}]` : '';
-          console.log(`           → BUNDLED ${txHash} via ${modeLabel} — tip ${bundleTipBps}bps (on-chain), target blocks ${win.targetBlock}..${win.targetBlock + BigInt(bundleBlocks - 1)} (${bundleAccepted}/${bundleBlocks} accepted, router ${win.router})${multiNote}`);
+          hashes = [...new Set(wins.map(w => w.txHash))];
+          targets = wins.map(w => Number(w.targetBlock));
+          pendingDeadline = bundleDeadline;
+          const bidUsd = wplsPrice != null ? Number(gasEst * bundleBid(0)) / 1e18 * wplsPrice : null;
+          bidNote = `${fmtUsd(bidUsd)} = ${bidUsd != null && simProfUsd ? (100 * bidUsd / simProfUsd).toFixed(0) : '?'}% of edge`;
+          modeLabel = `bundle (${winNames})`;
+          const detail = wins.map(w => `${w.relay.name} ${w.accepted}/${w.blocks} @${w.targetBlock}${w.builders != null ? ` →${w.builders} builders` : ''}`).join(', ');
+          console.log(`           → BUNDLED ${txHash} via ${modeLabel} — bid ${bidNote}, slot+${slotAge()}s of blk ${head}, target blocks ${win.targetBlock}..${win.targetBlock + BigInt(win.blocks - 1)} (${detail})`);
+          const lost = settled.map((s, i) => s.status === 'rejected' ? `${activeRelays[i].name}: ${s.reason && s.reason.message}` : null).filter(Boolean);
+          if (lost.length) console.log(`             relays that declined: ${lost.join('; ')}`);
           bundleErr = null;
           break;
         }
@@ -1180,6 +1251,7 @@ async function main() {
           throw new Error(`bundle failed (${bundleErr.message}) AND private fallback failed: ` + (j.error.message || JSON.stringify(j.error)));
         }
         txHash = j.result;
+        pendingDeadline = fbDeadline;
         sentMode = 'private';
         fallbackNote = 'bundle_failed_fallback_private:' + bundleErr.message;
         modeLabel = `private-fallback (${privateRpcUrl})`;
@@ -1196,15 +1268,23 @@ async function main() {
     daily.trades++;
     // v5.6.0: use sentMode (the mode actually used) so a bundle→private fallback reports honestly.
     const protLine = sentMode === 'bundle'
-      ? `\n📦 bundled (eth_sendBundle, tip ${bundleTipBps}bps, ${bundleAccepted}/${bundleBlocks} blocks) — out of public mempool`
+      ? `\n📦 bundled (eth_sendBundle, tip ${bundleTipBps}bps, ${bundleAccepted} blocks) — out of public mempool`
       : (sentMode !== 'public' ? '\n🔒 out of public mempool' : '');
-    await notify(`🚀 <b>Keeper SENT (live, ${sentMode})</b>\n${routeStr(r)}\n${venuesStr(r)}\nsim net ${fmtUsd(simNetUsd)} | bid ${bidGwei} gwei (${gasPriorityMult}×)${protLine}\n<code>${txHash}</code>`);
+    notify(`🚀 <b>Keeper SENT (live, ${sentMode})</b>\n${routeStr(r)}\n${venuesStr(r)}\nsim net ${fmtUsd(simNetUsd)} | bid ${bidNote}${protLine}\n<code>${txHash}</code>`);
 
     // ── Resolve the receipt, THEN write the row (col19/col20 always populated). ──
     // deadline (unix s) is carried so a non-included private/bundle tx can be marked
     // EXPIRED harmlessly once its on-chain deadline has passed with no receipt.
     // fallbackNote (v5.6.0) is carried so the outcome row records a bundle→private fallback.
-    const ctx = { txHash, route: routeStr(r), venues: venuesStr(r), simNetUsd, gasUsdEst: c.gasUsd, wplsPrice, usdS: c.usdS, mode: sentMode, fallbackNote, deadline: built.deadline };
+    const ctx = { txHash, route: routeStr(r), venues: venuesStr(r), simNetUsd, gasUsdEst: c.gasUsd, wplsPrice, usdS: c.usdS, mode: sentMode, fallbackNote, deadline: pendingDeadline,
+      txHashes: hashes.length ? hashes : [txHash], targets, nonce, scan: curScan };
+    // v5.13.0: never block the scan loop on a receipt outside public mode. Edges live one block, so a
+    // 90 s wait skipped ~8 blocks. resolvePending() watches every relay's hash after each cycle.
+    if (sentMode !== 'public') {
+      logRow(['ok', simNetUsd.toFixed(4), 'live', txHash, 'pending', `${fallbackNote ? fallbackNote + ';' : ''}submitted;${sentMode}`]);
+      pendingTxs.push({ ...ctx, ts: Date.now() });
+      return;
+    }
     const receipt = await waitReceipt(txHash, receiptWaitS * 1000);
     if (!receipt) {
       console.warn(`           → receipt not seen within ${receiptWaitS}s; logging pending + re-checking on later cycles`);
@@ -1270,13 +1350,16 @@ async function main() {
   // give up (and log a final pending row) after 10 minutes so nothing stays blank.
   async function resolvePending() {
     if (!pendingTxs.length) return;
-    const keep = [];
+    const keep = [], liveScan = curScan, liveShadow = curShadow;
     for (const p of pendingTxs) {
+      if (p.scan) { curScan = p.scan; curShadow = null; }   // outcome rows describe the block that fired
       let receipt = null;
-      try {
-        const j = await rpcRaw('eth_getTransactionReceipt', [p.txHash]);
-        if (!j.error && j.result) receipt = j.result;
-      } catch (e) { /* transient — try again next cycle */ }
+      for (const h of (p.txHashes || [p.txHash])) {   // each relay signs its own variant of the same nonce
+        try {
+          const j = await rpcRaw('eth_getTransactionReceipt', [h]);
+          if (!j.error && j.result) { receipt = j.result; p.txHash = h; break; }
+        } catch (e) { /* transient — try again next cycle */ }
+      }
       // For private/bundle: once the on-chain deadline has passed with no receipt, the tx
       // can no longer be included profitably (a late landing reverts on the expired
       // deadline). Treat it as EXPIRED harmlessly — never mined → no gas, no capital.
@@ -1286,9 +1369,10 @@ async function main() {
         console.log(`[${nowIso()}] resolving earlier pending live tx ${p.txHash}`);
         await resolveReceipt(receipt, p);
       } else if (privateMode && deadlinePassed) {
-        console.warn(`[${nowIso()}] private/${p.mode} tx ${p.txHash} expired (deadline passed, never included) — harmless, no gas/capital lost`);
-        logRow(['ok', p.simNetUsd != null ? Number(p.simNetUsd).toFixed(4) : '', 'live', p.txHash, 'expired', `${p.fallbackNote ? p.fallbackNote + ';' : ''}expired_not_included;${p.mode}`]);
-        await notify(`⏱ <b>Keeper tx EXPIRED</b> (not included before deadline via ${p.mode}; no gas/capital lost)\n<code>${p.txHash}</code>`);
+        const why = p.mode === 'bundle' ? await lossReason(p.targets) : '';
+        console.warn(`[${nowIso()}] private/${p.mode} tx ${p.txHash} expired (deadline passed, never included) — harmless, no gas/capital lost${why ? ' | ' + why : ''}`);
+        logRow(['ok', p.simNetUsd != null ? Number(p.simNetUsd).toFixed(4) : '', 'live', p.txHash, 'expired', `${p.fallbackNote ? p.fallbackNote + ';' : ''}expired_not_included;${p.mode}${why ? ';' + why : ''}`]);
+        notify(`⏱ <b>Keeper tx EXPIRED</b> (not included before deadline via ${p.mode}; no gas/capital lost)${why ? '\n' + why : ''}\n<code>${p.txHash}</code>`);
       } else if (Date.now() - p.ts < 10 * 60 * 1000) {
         keep.push(p);
       } else {
@@ -1298,6 +1382,20 @@ async function main() {
     }
     pendingTxs.length = 0;
     pendingTxs.push(...keep);
+    curScan = liveScan; curShadow = liveShadow;
+  }
+
+  // Was the first target block even built through the Vouch relay? If not, no private bundle could
+  // have landed (locally built block); if so, we were outbid or late. Best-effort, telemetry only.
+  async function lossReason(targets) {
+    if (!targets || !targets.length) return '';
+    try {
+      const n = Math.min(...targets);
+      const res = await fetch(`https://boost-relay.vouch.run/relay/v1/data/bidtraces/proposer_payload_delivered?block_number=${n}`,
+        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(3000) });
+      if (!res.ok) return '';
+      return (await res.json()).length ? `block_${n}_relay_built_outbid_or_late` : `block_${n}_locally_built_unreachable`;
+    } catch (e) { return ''; }
   }
 
   async function waitReceipt(txHash, timeoutMs) {
@@ -1342,6 +1440,7 @@ async function main() {
     console.log(`                tip ${bundleTipBps}bps of realized profit (paid on-chain to BlockFerret SearcherPaymentRouter, AFTER minProfit guard) | ${bundleBlocks}-block target window | tx deadline +${effectiveDeadlineS}s (non-included expires harmlessly, $0)`);
     console.log(`  Relays      : ${RELAYS.map(x => `${x.name} [${x.kind}]${x.enabled ? '' : ' (disabled)'}`).join(', ')} — fan-out over ${RELAYS.filter(x => x.enabled).length} active (any accept = success; all fail → private fallback)`);
     console.log(`  Fallback    : private bid ${fallbackGasPriorityMult}× base (vs ${gasPriorityMult}× normal, capped + edge-guarded) | fresh +${effectiveDeadlineS}s window | skip if <${minFallbackWindowS}s window left [Fix C v5.11.0]`);
+    console.log(`  Bundle bid  : ${(Math.min(bundleBidFrac, maxGasFracOfEdge) * 100).toFixed(0)}% of simulated edge (paid only if mined; capped by daily-loss allowance left + keeper balance) [v5.13.0]`);
   } else if (effectiveMode === 'private') {
     console.log(`  Submission  : 🔒 PRIVATE (${privateRpcUrl}) — out of public mempool, anti-front-run | tx deadline +${effectiveDeadlineS}s (non-included expires harmlessly)`);
   } else {
@@ -1360,14 +1459,15 @@ async function main() {
   if (LIVE) await notify(`🔴 <b>Arb-Me-Now keeper LIVE</b>\nexecutor <code>${executor}</code>\nmin net ${fmtUsd(minProfitUsd)} | maxTrades/day ${maxTradesPerDay}`);
 
   // ─── Detect loop: scan only when the block advances ─────────────────────────
-  let lastBlock = 0;
+  let lastBlock = 0, cycling = false;
   async function tick() {
+    if (cycling) return;   // one cycle at a time; the newest head is picked up as soon as it ends
     try {
       const bn = await getBlockNumber();
-      if (bn > lastBlock) {
+      if (bn > lastBlock && !cycling) {
         lastBlock = bn;
-        if (!busy) await runCycle(bn);
-        else console.log(`[${nowIso()}] blk ${bn}: send in flight, skipping scan (single-flight)`);
+        cycling = true;
+        try { await runCycle(bn); } finally { cycling = false; }
       }
     } catch (e) {
       console.error(`[${nowIso()}] block poll error: ${e.message}`);  // never crash the loop
@@ -1424,6 +1524,19 @@ async function main() {
     await tick();
     setInterval(tick, pollIntervalMs);
   }
+}
+
+// v5.13.0 bundle-lane gas price: spend `frac` of the simulated edge on gas, never below the old flat
+// bid (`floor`), and never more than any hard limit allows. The loss cap uses the full gas LIMIT, so
+// even a worst-case revert that burns everything stays inside today's remaining daily-loss allowance.
+function bundleGasPrice({ floor, frac, edgeUsd, plsUsd, gasEst, gasLimit, balance, lossLeftUsd, ceiling }) {
+  if (!(frac > 0) || !(edgeUsd > 0) || !(plsUsd > 0)) return floor;
+  const wei = usd => BigInt(Math.floor(Math.max(0, usd) / plsUsd * 1e9)) * 1000000000n;
+  let gp = wei(edgeUsd * frac) / gasEst;
+  const caps = [wei(lossLeftUsd) / gasLimit, balance * 9n / 10n / gasLimit];
+  if (ceiling != null) caps.push(ceiling);
+  for (const cap of caps) if (gp > cap) gp = cap;
+  return gp > floor ? gp : floor;
 }
 
 // ════════════════════════════════════════════════════════════════════════════
