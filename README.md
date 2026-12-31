@@ -121,7 +121,7 @@ The full explanation with a worked example is in the white paper, §5.1.
 ### v5.13.1 (2026-12-31)
 - **"Lane Proven": first bundle mined.** A 0 PLS test sent only through the Vouch endpoints landed in the first block targeted (28447276, about $0.02 gas). It proves the bundle lane; it is not an arbitrage win.
 - **Fixed:** direct Vouch acknowledges with `result: null`, which v5.13.0 miscounted as declined.
-- **Pilot settings:** bundle bid 80% of edge, `max_position_usd` $1,200. The $5 daily-loss cap still limits any bid to about $4.
+- **Pilot settings:** bundle bid 80% of edge, `max_position_usd` $1,200. `max_daily_loss_usd` $15 (raised from $5), so a bid tops out near $12 and edges up to about $15 get the full 80%.
 - **Honest status:** no arbitrage bundle has landed yet. See White Paper §10 (v5.13.1).
 
 ### v5.13.0 (2026-12-31)

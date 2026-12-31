@@ -104,7 +104,7 @@ h3 {{ font-size:11.5pt; color:#c2410c; margin:5mm 0 2mm; break-after: avoid; }}
 h2:first-of-type {{ margin-top:0; }}
 p, li {{ orphans:3; widows:3; }}
 a {{ color:#d20058; }}
-code {{ font-family:'DejaVu Sans Mono'; font-size:8.2pt; background:#f4f4f5; color:#c2410c; padding:0.3mm 1mm; border-radius:3px; word-break: break-all; }}
+code {{ font-family:'DejaVu Sans Mono'; font-size:8.2pt; background:#f4f4f5; color:#c2410c; padding:0.3mm 1mm; border-radius:3px; overflow-wrap: break-word; }}
 table {{ width:100%; border-collapse:collapse; margin:3mm 0 4mm; font-size:8.6pt; break-inside:auto; }}
 thead {{ display: table-header-group; }}
 tr {{ break-inside: avoid; }}
@@ -114,6 +114,7 @@ tbody tr:nth-child(even) td {{ background:#f8fafc; }}
 strong {{ color:#0b1220; }}
 ul, ol {{ padding-left:6mm; }}
 li {{ margin:0.8mm 0; }}
+  body > ul > li, .body > ul > li {{ margin-bottom: 7pt; }}
 </style></head><body>
 <section class="cover">
   <div class="bar"></div>
