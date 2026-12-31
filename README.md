@@ -4,7 +4,7 @@
 
 No install · No server · No API keys · Just open the live page.
 
-**Versioning (two independent tracks):** Browser scanner / site **v5.1.2** · Keeper engine (`server/keeper.js`) **v5.13.1** — the scanner and the server-side keeper are versioned separately. See the **Changelog** below for keeper releases (latest: v5.13.1 Lane Proven — first test bundle mined, Vouch null-ack fix).
+**Versioning (two independent tracks):** Browser scanner / site **v5.1.2** · Keeper engine (`server/keeper.js`) **v5.13.2** — the scanner and the server-side keeper are versioned separately. See the **Changelog** below for keeper releases (latest: v5.13.1 Lane Proven — first test bundle mined, Vouch null-ack fix).
 
 🔗 **[Launch the scanner →](https://cryptales.github.io/Arb-Me-Now/)**
 
@@ -117,6 +117,11 @@ The full explanation with a worked example is in the white paper, §5.1.
 ---
 
 ## Changelog
+
+### v5.13.2 (2026-12-31)
+- **Six live fires reviewed:** 6 accepted, 0 mined, $0 lost. In all three relay-built blocks the block builder's own bot reached our pools first; the other three blocks were built by validators, where bundles cannot land.
+- **Fixed:** relay calls time out after 3 s (was 8 s), so a hung relay no longer delays the next scan.
+- **Added:** true send time and per-relay reply times in the log.
 
 ### v5.13.1 (2026-12-31)
 - **"Lane Proven": first bundle mined.** A 0 PLS test sent only through the Vouch endpoints landed in the first block targeted (28447276, about $0.02 gas). It proves the bundle lane; it is not an arbitrage win.

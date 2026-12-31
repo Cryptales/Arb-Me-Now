@@ -1,4 +1,4 @@
-# Arb-Me-Now — Process Manual & White Paper (v5.13.1)
+# Arb-Me-Now — Process Manual & White Paper (v5.13.2)
 
 *PulseChain on-chain arbitrage scanner · analysis tool, not an execution bot · November 2026*
 
@@ -380,6 +380,25 @@ By default the page is read-only: it uses only `eth_call` and HTTPS GET requests
 ~~first mainnet deploy~~ (done, §3.13) · first profitable live trade when a net-positive route appears · ~~v5.0 server-side Telegram alerts~~ (done, §3.14) · ~~v5.1 keeper: per-block, simulate-first automatic execution~~ (done — simulate-only by default, live send unverified without a key, §3.15) · ~~v5.1.1 enriched keeper telemetry: best route per block with scanner-parity metrics~~ (done, §3.15) · ~~v5.1.2 shadow sizing telemetry: read-only engine-vs-callStatic capture on the best route~~ (done, §3.15) · ~~v5.1.3 read-only size-sweep shadow: 1.5×/2×/4× callStatic net on every fire~~ (done, §3.15) · ~~v5.2.0 guarded live pilot: real sends behind live_enabled + --live + env-var key matching the on-chain keeper(), with max_position_usd / max_daily_loss_usd guardrails~~ (done — first live fire executed and reverted-by-design at 16-block latency, §3.16) · ~~v5.3.0 inclusion-speed priority gas + gas-vs-edge guard + receipt accounting (realized P&L capture) + revert accounting with consecutive-revert circuit breaker~~ (done, §3.17) · ~~v5.4.0 MEV protection: private-first submission via BlockFerret (out of the public mempool) with a tight expire-harmlessly deadline, plus a scaffolded atomic-bundle path~~ (done — private/public functional, bundle scaffolded pending a contract-level payment-router change; private path not yet exercised against a real mined tx, §3.18) · ~~v5.5.0 bundle submission mode: new ArbExecutor `executeAndPay()` that tips BlockFerret's SearcherPaymentRouter from realized profit after the minProfit guard, plus a fully functional `eth_sendBundle` keeper path (live router/context fetch, identity signing, config-paste contract cutover)~~ (done — contract compiles clean + 21/21 tests; keeper bundle path wired to the verified mechanism but not yet exercised against the live builder endpoint or a deployed v5.5.0 contract; awaits the owner-key deploy, §3.19) · Balancer-V3 / Tide support if its liquidity grows · more venues and tokens.
 
 ## 10. Version history
+
+- **v5.13.2:** "Who Took It" (2026-12-31). **Six live fires reviewed: 6 bundles accepted, 0 mined, $0 lost.** Replaying each exact trade against past chain state reproduced the logged profit, and every edge was gone one block later. The same test over all 37 bundle fires since 2026-12-18:
+
+| Next block built by | Fires | First to touch our pools |
+|---|---:|---|
+| Vouch relay | 19 | The builder's own wallet in 8 |
+| Validator itself | 18 | Never the builder's wallet |
+
+  In all three relay-built blocks from the latest six fires, the wallet that built the block also ran an arbitrage transaction with a zero tip that reached our pools first. A higher bid may not beat a builder that trades for itself. Bundles cannot reach validator-built blocks at all. **Keeper change:** relay calls now time out after 3 s instead of 8 s, because the Vouch hub hung on three of the six fires and delayed the next block's scan. The log now shows the true send time and each relay's reply time; the older `slot+N s` figure was stamped after the slowest relay answered, so it overstated how late bundles were sent. Bids and limits are unchanged.
+
+- **Research note (2026-12-31, not built):** BlockFerret's `builder-context` endpoint shows, before we send, who will build the next block. Over 54 consecutive blocks it answered 200 for 11 blocks, all relay-built, and 503 for 43 blocks, of which 42 were validator-built. That could allow a small public-mempool transaction on validator-built blocks only. Backtest on the 18 such fires since 2026-12-18, assuming a win whenever our fee beats the first trade to touch our pools and that every miss burns the whole fee:
+
+| Flat fee per try | Wins of 18 | Net | Net without the best fire |
+|---:|---:|---:|---:|
+| $0.02 | 1 | $3.12 | -$0.34 |
+| $0.05 | 1 | $2.58 | -$0.85 |
+| $0.10 | 3 | $3.31 | -$0.07 |
+
+  Bidding 30% or more of the edge lost money in the same test. This is a small sample seen in hindsight: rivals can raise their fee, and one fire carries most of the profit.
 
 - **Pilot settings update (2026-12-31, config only, no code change):** the owner raised `max_daily_loss_usd` from $5 to **$15**, which lifts the bid ceiling described under v5.13.1 below. The shipped default stays $5. Calculated bids at an 80% share, assuming the gas limit is 25% above the gas estimate and today's allowance is unused:
 

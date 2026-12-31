@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
- * Arb-Me-Now v5.13.0 — Keeper (simulate-first, guarded live pilot + MEV protection)
+ * Arb-Me-Now v5.13.2 — Keeper (simulate-first, guarded live pilot + MEV protection)
  * ════════════════════════════════════════════════════════════════════════════
+ * v5.13.2: relay calls time out after 3 s (was 8 s) so one hung relay cannot delay the next block's
+ *   scan, and each relay's reply time and the true send time are logged. Bids and limits unchanged.
  * v5.13.0 "First Block" — 31 bundles accepted, 0 landed (2026-12-18..30): edges live ONE block, we
  *   finished simulating at a median 10.0 s into a 10 s slot, and we tipped pennies against rivals
  *   paying most of the edge. So:
@@ -195,7 +197,7 @@ function num(v, name, { min = -Infinity, max = Infinity, allowNull = false } = {
 function fail(msg) { console.error('✗ ' + msg); process.exit(1); }
 const nowIso = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const sleep  = ms => new Promise(r => setTimeout(r, ms));
-const KEEPER_VERSION = 'v5.13.1';
+const KEEPER_VERSION = 'v5.13.2';
 
 // ════════════════════════════════════════════════════════════════════════════
 // MAIN
@@ -386,6 +388,7 @@ async function main() {
 
   // ─── Robust RPC (timeout + retry/backoff + multi-URL fallback) ──────────────
   const RPC_TIMEOUT_MS = 8000, RPC_RETRIES = 2;
+  const RELAY_TIMEOUT_MS = 3000;   // v5.13.2: a slot is 10 s; a relay that has not answered in 3 s must not hold up the next scan
   async function rpcRaw(method, params) {
     let lastErr;
     for (let attempt = 0; attempt <= RPC_RETRIES; attempt++) {
@@ -494,7 +497,7 @@ async function main() {
     const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
     const { header } = signBundleIdentity(body);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), RELAY_TIMEOUT_MS);
     try {
       const res = await fetch(url, {
         method: 'POST',
@@ -521,7 +524,7 @@ async function main() {
   async function getBuilderContext() {
     const url = new URL('/v1/builder-context', privateRpcUrl).toString();
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), RELAY_TIMEOUT_MS);
     let j;
     try {
       const res = await fetch(url, { method: 'GET', signal: ctrl.signal });
@@ -1175,7 +1178,8 @@ async function main() {
       for (let attempt = 1; attempt <= bundleMaxRetries + 1; attempt++) {
         // Fan out to every enabled relay in parallel; ANY acceptance = success. With the default
         // 1-element RELAYS list this reduces to the v5.9.0 single-relay submit, byte-for-byte.
-        const settled = await Promise.allSettled(activeRelays.map(relay => submitToRelay(relay)));
+        const sentSlot = slotAge(), t0 = Date.now(), ms = [];   // v5.13.2: real send time + per-relay reply time
+        const settled = await Promise.allSettled(activeRelays.map((relay, i) => submitToRelay(relay).finally(() => { ms[i] = Date.now() - t0; })));
         const wins = settled.filter(s => s.status === 'fulfilled').map(s => s.value);
         if (wins.length) {
           const win = wins[0];                 // report the first accepting relay (nonce can mine once)
@@ -1189,8 +1193,9 @@ async function main() {
           bidNote = `${fmtUsd(bidUsd)} = ${bidUsd != null && simProfUsd ? (100 * bidUsd / simProfUsd).toFixed(0) : '?'}% of edge`;
           modeLabel = `bundle (${winNames})`;
           const detail = wins.map(w => `${w.relay.name} ${w.accepted}/${w.blocks} @${w.targetBlock}${w.builders != null ? ` →${w.builders} builders` : ''}`).join(', ');
-          console.log(`           → BUNDLED ${txHash} via ${modeLabel} — bid ${bidNote}, slot+${slotAge()}s of blk ${head}, target blocks ${win.targetBlock}..${win.targetBlock + BigInt(win.blocks - 1)} (${detail})`);
+          console.log(`           → BUNDLED ${txHash} via ${modeLabel} — bid ${bidNote}, sent slot+${sentSlot}s of blk ${head}, target blocks ${win.targetBlock}..${win.targetBlock + BigInt(win.blocks - 1)} (${detail})`);
           const lost = settled.map((s, i) => s.status === 'rejected' ? `${activeRelays[i].name}: ${s.reason && s.reason.message}` : null).filter(Boolean);
+          console.log(`             relay replies: ${activeRelays.map((x, i) => `${x.name} ${ms[i]}ms`).join(', ')}`);
           if (lost.length) console.log(`             relays that declined: ${lost.join('; ')}`);
           bundleErr = null;
           break;
