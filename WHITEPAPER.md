@@ -6,7 +6,9 @@
 
 ## 1. Purpose
 
-Arb-Me-Now finds price differences between decentralised exchanges (DEXs) on PulseChain and tells you whether a round-trip trade would make money **after DEX fees**. It reads live pool data straight from the chain, so all numbers come from a single block. It never signs or sends transactions, and it never asks for a wallet or private key.
+Arb-Me-Now finds price differences between decentralised exchanges (DEXs) on PulseChain and tells you whether a round-trip trade would make money **after DEX fees**. It reads live pool data straight from the chain, so all numbers come from a single block.
+
+It has two parts. The **scanner page** is read-only by default and never asks for a private key; connecting a wallet to send a trade is optional (§7). The **keeper** is a separate server program that can sign and send real trades with its own dedicated key, but only when its live switches are all on (§3.16).
 
 ## 2. Architecture
 
